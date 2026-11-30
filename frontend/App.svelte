@@ -202,7 +202,7 @@
  function deployPanelURL(){
    const host=profile.deploy_host.trim();
    const port=profile.deploy_web_port.trim()||'46002';
-   const secret=profile.deploy_secret_path.trim().replace(/^\\/+/, '');
+   const secret=profile.deploy_secret_path.trim().replace(/^\/+/, '');
    return host?'https://'+host+':'+port+(secret?'/'+secret:''):'';
  }
  async function copyDeployPanel(){
@@ -369,7 +369,7 @@
         <button class="secondary-button" on:click={()=>void exportProfile()}><Icon name="download" size={15}/>Экспорт JSON</button>
         <button class="secondary-button" on:click={()=>void importProfile()}><Icon name="upload" size={15}/>Импорт JSON</button>
         <button class="secondary-button" on:click={()=>void openConfigFolder()}><Icon name="folder-open" size={15}/>Папка настроек</button>
-       </div></span></div>
+       </div>
      </section>
      <section class="settings-card update-card"><div class="settings-card-head"><span class="settings-symbol cyan"><Icon name="refresh" size={18}/></span><div><h3>Обновления</h3><p>Текущая версия v{version}</p></div></div>
       <button class="secondary-button" disabled={state.updateChecking} on:click={()=>void checkUpdates().catch(e=>error=String(e))}><Icon name="refresh" size={15}/>{state.updateChecking?'Проверяю…':'Проверить обновления'}</button>
