@@ -9,6 +9,7 @@
  import {defaults,type Profile,type State,type Update,type DeployResult,type DeployProgress,type DeployAction} from './types';
  import {version} from './package.json';
 
+ type ProfileStringKey = { [K in keyof Profile]: Profile[K] extends string ? K : never }[keyof Profile];
  type Page='connection'|'settings'|'deploy'|'routing'|'logs';
  let profile:Profile={...defaults};
  let remember=true;
@@ -110,7 +111,7 @@
    }catch(e){error=String(e);if(!running)page='settings';}
    finally{action=false;}
  }
- async function mode(key:keyof Profile,value:string){
+ async function mode(key:ProfileStringKey,value:string){
    if(key==='internet_mode'&&value==='proxy'){
      profile.gooby=false;
      profile.turn_transport='tcp';
