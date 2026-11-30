@@ -428,14 +428,6 @@ func (m *Manager) Recover(tun bool) {
 		cancel()
 	}
 }
-func (m *Manager) SetWiFiPreferences(p Profile) {
-	m.mu.Lock()
-	m.profile.WifiAutoPause = p.WifiAutoPause
-	m.profile.WifiNetworkListMode = p.WifiNetworkListMode
-	m.profile.WifiNetworkListSsids = p.WifiNetworkListSsids
-	m.mu.Unlock()
-}
-
 func (m *Manager) SetSystemProxy(enabled bool) {
 	m.mu.Lock()
 	helper := m.helper
