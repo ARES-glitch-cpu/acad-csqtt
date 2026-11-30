@@ -129,9 +129,9 @@
    try{
      const ssid=(await backend().CurrentWiFiSSID()).trim();
      if(!ssid){wifiMessage='Сейчас активная Wi-Fi-сеть не обнаружена.';return;}
-     const saved=profile.wifi_network_list_ssids.split(/\\r?\\n/).map(x=>x.trim()).filter(Boolean);
+     const saved=profile.wifi_network_list_ssids.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
      if(!saved.includes(ssid))saved.push(ssid);
-     profile.wifi_network_list_ssids=saved.join('\\n');
+     profile.wifi_network_list_ssids=saved.join('\n');
      dirty();
      wifiMessage='Сеть «'+ssid+'» добавлена в список.';
    }catch(e){wifiMessage=String(e);}

@@ -48,7 +48,7 @@ func TestNormalizeWiFiSSID(t *testing.T) {
 }
 
 func TestWiFiPolicyValidation(t *testing.T) {
-	profile := DefaultProfile()
+	profile := valid()
 	profile.WifiAutoPause = true
 	profile.WifiNetworkListMode = "invalid"
 	if _, err := profile.Validate(); err == nil {
