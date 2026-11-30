@@ -226,6 +226,7 @@ func LoadProfile(directory string) (Profile, error) {
 	}
 	if os.IsNotExist(err) {
 		data, err = legacyProfile()
+		migrate = err == nil
 	}
 	if os.IsNotExist(err) {
 		return profile, nil
