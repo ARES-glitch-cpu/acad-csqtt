@@ -159,7 +159,13 @@ func (a *App) ImportProfile() (client.Profile, error) {
 		Title: "Импортировать профиль CSQTT",
 		Filters: []runtime.FileFilter{{DisplayName: "Профиль CSQTT (JSON)", Pattern: "*.json"}},
 	})
-	if err != nil || path == "" { return client.Profile{}, err }
+	if err != nil { return client.Profile{}, err }
+	if path == "" {
+		a.mu.Lock()
+		current := a.profile
+		a.mu.Unlock()
+		return current, nil
+	}
 	data, err := os.ReadFile(path)
 	if err != nil { return client.Profile{}, err }
 	profile := client.DefaultProfile()
