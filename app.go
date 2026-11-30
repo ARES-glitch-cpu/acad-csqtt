@@ -154,7 +154,7 @@ func (a *App) ExportProfile() error {
 	}{Format:"csqtt-profile-export",Version:1,Profile:profile}
 	data, err := json.MarshalIndent(payload,"","  ")
 	if err != nil { return err }
-	return os.WriteFile(path,append(data,'\\n'),0600)
+	return os.WriteFile(path,append(data,'\n'),0600)
 }
 
 func (a *App) ImportProfile() (client.Profile, error) {
