@@ -38,6 +38,9 @@ export interface Profile {
   ip_routing: boolean;
   ip_whitelist: boolean;
   direct_ips: string;
+  wifi_auto_pause: boolean;
+  wifi_network_list_mode: string;
+  wifi_network_list_ssids: string;
   deploy_host: string;
   deploy_user: string;
   deploy_password: string;
@@ -86,6 +89,7 @@ export const defaults: Profile = {
   vk_auth_mode: 'vkcalls', client_ids: '', captcha_mode: 'auto', custom_turn_ips: '', turn_subnet: '', turn_ip_limit: 'ALL',
   domain_routing: false, exclude_ru_zones: false, template_domains: false, domain_whitelist: false,
   direct_domains: '', ip_routing: false, ip_whitelist: false, direct_ips: '',
+  wifi_auto_pause: false, wifi_network_list_mode: 'all', wifi_network_list_ssids: '',
   deploy_host:'', deploy_user:'root', deploy_password:'', deploy_ssh_port:'22',
   deploy_peer_port:'46000', deploy_web_port:'46002', deploy_private_key:'',
   deploy_key_passphrase:'', deploy_host_key:'', deploy_mode:'systemd', deploy_instance:'main',

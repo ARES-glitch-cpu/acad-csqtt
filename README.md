@@ -52,10 +52,10 @@
 
 Некоторые Android-функции привязаны к мобильной платформе и не переносятся буквально:
 
-- Android per-app VPN routing заменён на доменные и IPv4-правила системного TUN; список установленных Android-приложений отсутствует.
-- Сканирование SSID и Android Wi-Fi auto-pause/allowlist не перенесены в данный выпуск.
-- Android Battery Saver/PowerManager не имеет прямого аналога в desktop UI.
-- Android VK Auto-JS/WebView и управление VK-токенами не перенесены; доступен режим `vkcalls`.
+- Android per-app VPN routing заменён на доменные и IPv4-правила системного TUN; список установленных Android-приложений недоступен на настольных ОС.
+- Wi-Fi auto-pause перенесена в desktop-аналог: текущий SSID определяется средствами Windows или Linux, доступны режимы «любая сеть», «чёрный список» и «белый список», после выхода из выбранной сети сессия возобновляется автоматически.
+- Android Battery Saver/PowerManager не переносится буквально: настольные ОС сами управляют энергосбережением, а Android-механизм освобождения CPU wake lock на Windows/Linux отсутствует.
+- Android VK Auto-JS/WebView и управление VK-токенами не перенесены в этот выпуск; доступен режим `vkcalls`. Для WebView-потока нужен отдельный desktop OAuth-контур, а не имитация мобильного WebView.
 - Android foreground service, разрешения VPN и мобильные уведомления заменены средствами Windows/Linux и системным треем.
 
 ## Сборка

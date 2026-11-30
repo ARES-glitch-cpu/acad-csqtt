@@ -21,6 +21,7 @@
  let proxyMessage='';
  let proxyOK=false;
  let proxyBusy=false;
+ let wifiMessage='';
  let state:State={status:'offline',message:'Готов к подключению',active:0,upload:0,download:0,ip:'',ready:false,logs:[],revision:0,update:null,updateChecking:false,updateMessage:''};
  let modal:Update|null=null;
  let dismissed='';
@@ -41,7 +42,7 @@
  $: running=state.status!=='offline';
  $: stopping=state.status==='stopping';
  $: connecting=['connecting','checking','recovering'].includes(state.status);
- $: statusTitle=({offline:'Не подключено',connecting:'Устанавливаем связь',checking:'Проверяем интернет',online:'Защищённое соединение',recovering:'Восстанавливаем связь',stopping:'Завершаем сессию',unconfirmed:'Требуется проверка'} as Record<string,string>)[state.status]||state.status;
+ $: statusTitle=({offline:'Не подключено',connecting:'Устанавливаем связь',checking:'Проверяем интернет',online:'Защищённое соединение',recovering:'Восстанавливаем связь',stopping:'Завершаем сессию',unconfirmed:'Требуется проверка',paused:'Автопауза Wi-Fi'} as Record<string,string>)[state.status]||state.status;
  $: pageTitle=page==='connection'?'Обзор соединения':page==='settings'?'Параметры подключения':page==='deploy'?'Управление сервером':page==='routing'?'Маршрутизация':'Журнал событий';
  $: pageSubtitle=page==='connection'?'Единая панель управления защищённым подключением.':page==='settings'?'Профиль, транспорт и параметры локальной сети.':page==='deploy'?'Безопасная проверка, установка и обслуживание VPS через SSH.':page==='routing'?'Правила обработки доменов и IPv4-адресов в системном TUN.':'Диагностика, события ядра и состояние сессии.';
  $: if(state.update&&state.update.version!==dismissed)modal=state.update;
@@ -122,6 +123,18 @@
      try{await flush();await backend().SetSystemProxy(value==='1');}
      catch(e){error=String(e);}
    }
+ }
+ async function addCurrentWifi(){
+   wifiMessage='Определяю подключённую Wi-Fi-сеть…';
+   try{
+     const ssid=(await backend().CurrentWiFiSSID()).trim();
+     if(!ssid){wifiMessage='Сейчас активная Wi-Fi-сеть не обнаружена.';return;}
+     const saved=profile.wifi_network_list_ssids.split(/\\r?\\n/).map(x=>x.trim()).filter(Boolean);
+     if(!saved.includes(ssid))saved.push(ssid);
+     profile.wifi_network_list_ssids=saved.join('\\n');
+     dirty();
+     wifiMessage='Сеть «'+ssid+'» добавлена в список.';
+   }catch(e){wifiMessage=String(e);}
  }
  async function checkProxy(){
    proxyBusy=true;proxyMessage='Проверяю доступность HTTP CONNECT…';
@@ -241,7 +254,7 @@
   <div class="sidebar-spacer"></div>
   <div class="sidebar-status" class:connected={online}>
    <span class="status-orb"></span>
-   <div><strong>{online?'Туннель активен':connecting?'Подключение…':'Туннель отключён'}</strong><small>{online?'Трафик защищён':connecting?'Ожидание ответа':'Готов к запуску'}</small></div>
+   <div><strong>{online?'Туннель активен':state.status==='paused'?'Пауза по Wi-Fi':connecting?'Подключение…':'Туннель отключён'}</strong><small>{online?'Трафик защищён':connecting?'Ожидание ответа':'Готов к запуску'}</small></div>
   </div>
   <div class="sidebar-bottom">
    <div class="user-chip"><span class="avatar">{profile.role==='client'?'C':'A'}</span><div><strong>{profile.role==='client'?'Клиент':'Администратор'}</strong><small>Профиль подключения</small></div><button title="Открыть настройки" on:click={()=>page='settings'}><Icon name="settings" size={16}/></button></div>
@@ -271,7 +284,7 @@
       <div class="hero-main">
        <div class="hero-copy">
         <span class="hero-label">{online?'ЗАЩИЩЁННЫЙ КАНАЛ АКТИВЕН':'ВАША СЕТЬ ПОД КОНТРОЛЕМ'}</span>
-        <h2>{online?'Вы в защищённой сети':'Подключитесь к своей сети'}</h2>
+        <h2>{online?'Вы в защищённой сети':state.status==='paused'?'Сессия приостановлена':'Подключитесь к своей сети'}</h2>
         <p>{state.message}</p>
         <div class="hero-tags"><span><Icon name="shield" size={14}/>{profile.tun==='1'?'Системный TUN':'Локальный прокси'}</span><span><Icon name="server" size={14}/>{profile.internet_mode==='proxy'?'Через прокси':'Прямое соединение'}</span></div>
        </div>
@@ -358,6 +371,20 @@
      </section>
      <section class="settings-card"><div class="settings-card-head"><span class="settings-symbol violet"><Icon name="fingerprint" size={18}/></span><div><h3>Параметры VK и TLS</h3><p>Совместимость аутентификации и TLS ClientHello.</p></div></div>
       <Fields disabled={running} bind:profile changed={dirty} fields={[{key:'fingerprint',label:'TLS Client fingerprint',options:['chrome','safari','firefox','edge','opera']},{key:'vk_auth_mode',label:'Авторизация VK',options:['vkcalls']},{key:'captcha_mode',label:'Обработка капчи',options:['auto','rjs','wv']},{key:'client_ids',label:'Дополнительные Client IDs',hint:'Необязательно · значения через запятую'}]}/>
+     </section>
+     <section class="settings-card"><div class="settings-card-head"><span class="settings-symbol cyan"><Icon name="wifi" size={18}/></span><div><h3>Автопауза Wi-Fi</h3><p>Настольный аналог Android-правила сетей Wi-Fi.</p></div></div>
+      <label class="save-toggle"><input type="checkbox" checked={profile.wifi_auto_pause} on:change={e=>{profile.wifi_auto_pause=e.currentTarget.checked;dirty();}}/><span><b>Приостанавливать туннель в выбранных Wi-Fi сетях</b><small>После выхода из такой сети подключение автоматически возобновится.</small></span></label>
+      <label class="field"><span>Правило сети</span>
+       <select bind:value={profile.wifi_network_list_mode} on:change={dirty}>
+        <option value="all">Любая Wi-Fi сеть</option>
+        <option value="blacklist">Чёрный список · пауза только в перечисленных</option>
+        <option value="whitelist">Белый список · пауза во всех, кроме перечисленных</option>
+       </select>
+      </label>
+      <label class="field"><span>SSID сетей · по одному на строку</span><textarea rows="4" bind:value={profile.wifi_network_list_ssids} on:input={dirty} spellcheck="false" placeholder="Home Wi-Fi&#10;Office Wi-Fi"></textarea><small>Список используется в режимах чёрного и белого списка. Для режима «Любая сеть» он не нужен.</small></label>
+      <button class="secondary-button" on:click={()=>void addCurrentWifi()}><Icon name="wifi" size={15}/>Добавить текущую Wi-Fi сеть</button>
+      {#if wifiMessage}<p class="feedback" role="status">{wifiMessage}</p>{/if}
+      <div class="config-path"><Icon name="info" size={15}/><span>SSID определяется системными средствами Windows или NetworkManager / iwgetid в Linux. Если система не сообщает имя сети, автопауза не срабатывает.</span></div>
      </section>
      <section class="settings-card"><div class="settings-card-head"><span class="settings-symbol amber"><Icon name="monitor" size={18}/></span><div><h3>Локальные порты</h3><p>Адреса прокси, доступных на этом компьютере.</p></div></div>
       <Fields disabled={running} bind:profile changed={dirty} fields={[{key:'socks_port',label:'Порт SOCKS5'},{key:'http_port',label:'Порт HTTP'},{key:'generation',label:'Поколение'},{key:'salt',label:'Salt',secret:true}]}/>
