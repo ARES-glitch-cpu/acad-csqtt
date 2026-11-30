@@ -45,7 +45,9 @@ type App struct {
 
 func NewApp(directory, version string, smoke bool) *App {
 	p, e := client.LoadProfile(directory)
-	a := &App{directory: directory, version: version, profile: p, remember: true, smoke: smoke, manager: client.NewManager(directory, version)}
+	manager := client.NewManager(directory, version)
+	manager.SetWiFiPreferences(p)
+	a := &App{directory: directory, version: version, profile: p, remember: true, smoke: smoke, manager: manager}
 	if e != nil {
 		a.loadError = e.Error()
 	}
@@ -123,6 +125,7 @@ func (a *App) SaveProfile(p client.Profile, remember bool) error {
 		return errors.New("Не удалось сохранить профиль. Проверьте доступ к записи в папку программы.")
 	}
 	a.profile = p
+	a.manager.SetWiFiPreferences(p)
 	a.remember = remember
 	a.loadError = ""
 	a.draft = false
@@ -202,6 +205,7 @@ func (a *App) OpenConfigFolder() error {
 func (a *App) SetDraft(p client.Profile, remember bool) {
 	a.mu.Lock()
 	a.profile = p
+	a.manager.SetWiFiPreferences(p)
 	a.remember = remember
 	a.draft = true
 	if a.saveTimer != nil {
@@ -256,6 +260,7 @@ func (a *App) connect() error {
 }
 func (a *App) Disconnect() client.State          { a.manager.Stop(); return a.manager.Snapshot() }
 func (a *App) SetSystemProxy(enabled bool)       { a.manager.SetSystemProxy(enabled) }
+func (a *App) CurrentWiFiSSID() (string, error)     { return client.CurrentWiFiSSID() }
 func (a *App) CheckProxy(p client.Profile) error { return client.CheckProxy(a.ctx, p) }
 func (a *App) CheckInternet()                    { go a.manager.CheckInternet() }
 func (a *App) CheckUpdates()                     { a.mu.Lock(); p := a.profile; a.mu.Unlock(); a.manager.CheckUpdates(p) }

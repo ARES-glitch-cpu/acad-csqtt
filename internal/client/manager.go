@@ -64,6 +64,9 @@ type Manager struct {
 	internetChecking    bool
 	bypass              []string
 	secrets             []string
+	desiredRunning      bool
+	pausedForWiFi       bool
+	wifiPauseSSID       string
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	stopDone            chan struct{}
@@ -71,7 +74,9 @@ type Manager struct {
 
 func NewManager(directory, version string) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Manager{Directory: directory, Version: version, state: State{Status: "offline", Message: "Готов к подключению", Logs: []LogLine{}}, ctx: ctx, cancel: cancel}
+	m := &Manager{Directory: directory, Version: version, state: State{Status: "offline", Message: "Готов к подключению", Logs: []LogLine{}}, ctx: ctx, cancel: cancel}
+	go m.watchWiFi()
+	return m
 }
 func (m *Manager) Snapshot() State {
 	m.mu.Lock()
@@ -182,6 +187,9 @@ func (m *Manager) Start(p Profile) error {
 	if e != nil {
 		return e
 	}
+	m.desiredRunning = true
+	m.pausedForWiFi = false
+	m.wifiPauseSSID = ""
 	m.session++
 	m.profile = p
 	m.ready = false
@@ -204,6 +212,7 @@ func (m *Manager) Start(p Profile) error {
 	m.state.Download = 0
 	m.core, e = m.launch(args, env, "core", m.session)
 	if e != nil {
+		m.desiredRunning = false
 		return e
 	}
 	m.set("connecting", "Получаю конфигурацию сервера…")
@@ -321,11 +330,27 @@ func (m *Manager) consume(session uint64, kind, line string) {
 }
 func (m *Manager) Stop() {
 	m.mu.Lock()
+	m.desiredRunning = false
+	m.pausedForWiFi = false
+	m.wifiPauseSSID = ""
+	m.mu.Unlock()
+	m.stopProcesses(false)
+}
+
+func (m *Manager) stopProcesses(preserveWiFiIntent bool) {
+	m.mu.Lock()
 	if m.stopDone != nil {
 		m.mu.Unlock()
 		return
 	}
 	if m.core == nil && m.helper == nil {
+		if preserveWiFiIntent && m.desiredRunning && m.pausedForWiFi {
+			m.set("paused", "Автопауза Wi-Fi · "+m.wifiPauseSSID)
+		} else {
+			m.pausedForWiFi = false
+			m.wifiPauseSSID = ""
+			m.set("offline", "Отключено")
+		}
 		m.mu.Unlock()
 		return
 	}
@@ -336,7 +361,11 @@ func (m *Manager) Stop() {
 	m.core = nil
 	m.helper = nil
 	m.state.Ready = false
-	m.set("stopping", "Восстанавливаю настройки сети…")
+	message := "Восстанавливаю настройки сети…"
+	if preserveWiFiIntent {
+		message = "Приостанавливаю туннель для Wi-Fi сети…"
+	}
+	m.set("stopping", message)
 	m.mu.Unlock()
 	go func() {
 		defer close(done)
@@ -365,7 +394,13 @@ func (m *Manager) Stop() {
 		m.mu.Lock()
 		m.state.Active = 0
 		m.state.Ready = false
-		m.set("offline", "Отключено")
+		if preserveWiFiIntent && m.desiredRunning && m.pausedForWiFi {
+			m.set("paused", "Автопауза Wi-Fi · "+m.wifiPauseSSID)
+		} else {
+			m.pausedForWiFi = false
+			m.wifiPauseSSID = ""
+			m.set("offline", "Отключено")
+		}
 		m.stopDone = nil
 		m.mu.Unlock()
 	}()
@@ -393,6 +428,14 @@ func (m *Manager) Recover(tun bool) {
 		cancel()
 	}
 }
+func (m *Manager) SetWiFiPreferences(p Profile) {
+	m.mu.Lock()
+	m.profile.WifiAutoPause = p.WifiAutoPause
+	m.profile.WifiNetworkListMode = p.WifiNetworkListMode
+	m.profile.WifiNetworkListSsids = p.WifiNetworkListSsids
+	m.mu.Unlock()
+}
+
 func (m *Manager) SetSystemProxy(enabled bool) {
 	m.mu.Lock()
 	helper := m.helper

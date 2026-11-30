@@ -54,6 +54,9 @@ type Profile struct {
 	IPRouting     bool   `json:"ip_routing"`
 	IPWhitelist   bool   `json:"ip_whitelist"`
 	DirectIPs     string `json:"direct_ips"`
+	WifiAutoPause bool `json:"wifi_auto_pause"`
+	WifiNetworkListMode string `json:"wifi_network_list_mode"`
+	WifiNetworkListSsids string `json:"wifi_network_list_ssids"`
 	DeployHost          string `json:"deploy_host"`
 	DeployUser          string `json:"deploy_user"`
 	DeployPassword      string `json:"deploy_password"`
@@ -72,7 +75,7 @@ type Profile struct {
 }
 
 func DefaultProfile() Profile {
-	return Profile{Role: "admin", Proxy: "10.0.0.1:3128", SocksPort: "1080", HTTPPort: "8080", Workers: "6", Obfs: "unified", SRTP: "auto", Generation: "0", InternetMode: "proxy", SystemProxy: "0", Tun: "0", TurnTransport: "tcp", GoobyStrategy: "current", Fingerprint: "chrome", VkAuthMode: "vkcalls", CaptchaMode: "auto", TurnIPLimit: "ALL", DeploySSHPort: "22", DeployPeerPort: "46000", DeployWebPort: "46002", DeployMode: "systemd", DeployInstance: "main"}
+	return Profile{Role: "admin", Proxy: "10.0.0.1:3128", SocksPort: "1080", HTTPPort: "8080", Workers: "6", Obfs: "unified", SRTP: "auto", Generation: "0", InternetMode: "proxy", SystemProxy: "0", Tun: "0", TurnTransport: "tcp", GoobyStrategy: "current", Fingerprint: "chrome", VkAuthMode: "vkcalls", CaptchaMode: "auto", TurnIPLimit: "ALL", WifiNetworkListMode: "all", DeploySSHPort: "22", DeployPeerPort: "46000", DeployWebPort: "46002", DeployMode: "systemd", DeployInstance: "main"}
 }
 
 var separators = regexp.MustCompile(`[\s,;]+`)
@@ -201,6 +204,20 @@ func (p Profile) Validate() ([]string, error) {
 	}
 	if p.SRTP != "auto" && p.SRTP != "wrap" && p.SRTP != "dtls" {
 		return nil, errors.New("Неверный режим SRTP.")
+	}
+	mode := p.WifiNetworkListMode
+	if mode == "" { mode = "all" }
+	if mode != "all" && mode != "blacklist" && mode != "whitelist" {
+		return nil, errors.New("Wi-Fi автопауза: выберите режим любой сети, чёрного или белого списка.")
+	}
+	if len(p.WifiNetworkListSsids) > 4096 {
+		return nil, errors.New("Список Wi-Fi сетей слишком большой.")
+	}
+	for _, row := range strings.Split(p.WifiNetworkListSsids, "\n") {
+		ssid := normalizeWiFiSSID(row)
+		if len(ssid) > 32 {
+			return nil, errors.New("Имя Wi-Fi сети не должно превышать 32 байта.")
+		}
 	}
 	return hashes, nil
 }
