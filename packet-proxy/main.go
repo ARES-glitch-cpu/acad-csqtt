@@ -15,12 +15,15 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"strconv"
+	"sync"
 	"time"
 
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 type dialer func(context.Context, string, string) (net.Conn, error)
+type udpAssociationFactory func(context.Context) (net.Conn, *net.UDPConn, error)
 
 var bypassUpdates = make(chan netip.Addr, 128)
 
@@ -60,10 +63,10 @@ func main() {
 	var err error
 	if *mode == "mts-proxy" {
 		if err = loopback(*upstreamSocks); err == nil {
-			err = runProxies(ctx, cancel, *socks, *web, socks5Dialer(*upstreamSocks), controller, "MTS_PROXY_READY")
+			err = runProxies(ctx, cancel, *socks, *web, socks5Dialer(*upstreamSocks), controller, "MTS_PROXY_READY", func(ctx context.Context) (net.Conn, *net.UDPConn, error) { return socks5UDPAssociate(ctx, *upstreamSocks) })
 		}
 	} else {
-		ready := func(dial dialer) error { return runProxies(ctx, cancel, *socks, *web, dial, controller, "PROXY_READY") }
+		ready := func(dial dialer) error { return runProxies(ctx, cancel, *socks, *web, dial, controller, "PROXY_READY", nil) }
 		if *mode == "tun" {
 			err = runTunMode(ctx, *core, *ip, *dns, *bypass, *tunUDS, *parent, func() error {
 				d := &net.Dialer{Timeout: 25 * time.Second}
@@ -177,6 +180,71 @@ func socks5Dialer(upstream string) dialer {
 	}
 }
 
+func socks5UDPAssociate(ctx context.Context, upstream string) (net.Conn, *net.UDPConn, error) {
+	control, err := (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp4", upstream)
+	if err != nil {
+		return nil, nil, fmt.Errorf("MTS Link SOCKS5 UDP control connect: %w", err)
+	}
+	fail := func(err error) (net.Conn, *net.UDPConn, error) {
+		control.Close()
+		return nil, nil, err
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	if value, ok := ctx.Deadline(); ok && value.Before(deadline) {
+		deadline = value
+	}
+	if err := control.SetDeadline(deadline); err != nil {
+		return fail(err)
+	}
+	if _, err := control.Write([]byte{5, 1, 0}); err != nil {
+		return fail(err)
+	}
+	var greeting [2]byte
+	if _, err := io.ReadFull(control, greeting[:]); err != nil {
+		return fail(err)
+	}
+	if greeting[0] != 5 || greeting[1] != 0 {
+		return fail(errors.New("MTS Link SOCKS5 UDP greeting rejected"))
+	}
+	if _, err := control.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		return fail(err)
+	}
+	var response [4]byte
+	if _, err := io.ReadFull(control, response[:]); err != nil {
+		return fail(err)
+	}
+	if response[0] != 5 || response[1] != 0 || response[3] != 1 {
+		return fail(fmt.Errorf("MTS Link SOCKS5 UDP ASSOCIATE rejected (code %d, type %d)", response[1], response[3]))
+	}
+	var bound [6]byte
+	if _, err := io.ReadFull(control, bound[:]); err != nil {
+		return fail(err)
+	}
+	port := int(binary.BigEndian.Uint16(bound[4:]))
+	ip := net.IPv4(bound[0], bound[1], bound[2], bound[3])
+	if ip.IsUnspecified() {
+		host, _, splitErr := net.SplitHostPort(upstream)
+		if splitErr != nil {
+			return fail(splitErr)
+		}
+		ip = net.ParseIP(host)
+		if ip == nil || ip.To4() == nil {
+			return fail(errors.New("MTS Link SOCKS5 returned an unspecified UDP relay address"))
+		}
+	}
+	if port == 0 {
+		return fail(errors.New("MTS Link SOCKS5 returned an invalid UDP relay port"))
+	}
+	if err := control.SetDeadline(time.Time{}); err != nil {
+		return fail(err)
+	}
+	udp, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: ip.To4(), Port: port})
+	if err != nil {
+		return fail(fmt.Errorf("MTS Link SOCKS5 UDP relay socket: %w", err))
+	}
+	return control, udp, nil
+}
+
 func runProxyMode(ctx context.Context, cancel context.CancelFunc, core, ip, dns, socks, web *string, ready func(dialer) error) error {
 	localIP, err := netip.ParseAddr(*ip)
 	if err != nil || !localIP.Is4() {
@@ -255,7 +323,7 @@ func runProxyMode(ctx context.Context, cancel context.CancelFunc, core, ip, dns,
 	return nil
 }
 
-func runProxies(ctx context.Context, cancel context.CancelFunc, socks, web string, dial dialer, controller *proxyController, readyMessage string) error {
+func runProxies(ctx context.Context, cancel context.CancelFunc, socks, web string, dial dialer, controller *proxyController, readyMessage string, udpFactory udpAssociationFactory) error {
 	if err := loopback(socks); err != nil {
 		return err
 	}
@@ -287,7 +355,7 @@ func runProxies(ctx context.Context, cancel context.CancelFunc, socks, web strin
 				}
 				return
 			}
-			go serveSOCKS(conn, dial)
+			go serveSOCKS(ctx, conn, dial, udpFactory)
 		}
 	}()
 	if err := controller.setReady(); err != nil {
@@ -345,7 +413,7 @@ func bridge(client net.Conn, remote net.Conn) {
 	<-done
 }
 
-func serveSOCKS(client net.Conn, dial dialer) {
+func serveSOCKS(parent context.Context, client net.Conn, dial dialer, udpFactory udpAssociationFactory) {
 	defer client.Close()
 	client.SetDeadline(time.Now().Add(30 * time.Second))
 	var head [2]byte
@@ -372,47 +440,142 @@ func serveSOCKS(client net.Conn, dial dialer) {
 		return
 	}
 	reply := func(code byte) { client.Write([]byte{5, code, 0, 1, 127, 0, 0, 1, 0, 0}) }
-	if req[1] != 1 {
-		reply(7)
-		return
-	} // No UDP ASSOCIATE or BIND.
 	var host string
 	switch req[3] {
 	case 1:
 		var value [4]byte
-		if _, err := io.ReadFull(client, value[:]); err != nil {
-			return
-		}
+		if _, err := io.ReadFull(client, value[:]); err != nil { return }
 		host = net.IP(value[:]).String()
 	case 3:
 		var size [1]byte
-		if _, err := io.ReadFull(client, size[:]); err != nil || size[0] == 0 {
-			return
-		}
+		if _, err := io.ReadFull(client, size[:]); err != nil || size[0] == 0 { return }
 		value := make([]byte, int(size[0]))
-		if _, err := io.ReadFull(client, value); err != nil {
-			return
-		}
+		if _, err := io.ReadFull(client, value); err != nil { return }
 		host = string(value)
+	case 4:
+		var value [16]byte
+		if _, err := io.ReadFull(client, value[:]); err != nil { return }
+		host = net.IP(value[:]).String()
 	default:
 		reply(8)
 		return
 	}
-	var port [2]byte
-	if _, err := io.ReadFull(client, port[:]); err != nil {
-		return
+	var portBytes [2]byte
+	if _, err := io.ReadFull(client, portBytes[:]); err != nil { return }
+	port := int(binary.BigEndian.Uint16(portBytes[:]))
+	switch req[1] {
+	case 1:
+		ctx, cancel := context.WithTimeout(parent, 25*time.Second)
+		defer cancel()
+		remote, err := dial(ctx, "tcp4", net.JoinHostPort(host, strconv.Itoa(port)))
+		if err != nil {
+			reply(4)
+			return
+		}
+		reply(0)
+		client.SetDeadline(time.Time{})
+		bridge(client, remote)
+	case 3:
+		if udpFactory == nil {
+			reply(7)
+			return
+		}
+		client.SetDeadline(time.Time{})
+		serveSOCKSUDP(parent, client, host, port, udpFactory, reply)
+	default:
+		reply(7) // BIND is not supported.
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-	remote, err := dial(ctx, "tcp4", net.JoinHostPort(host, fmt.Sprint(binary.BigEndian.Uint16(port[:]))))
-	if err != nil {
-		reply(4)
-		return
-	}
-	reply(0)
-	client.SetDeadline(time.Time{})
-	bridge(client, remote)
 }
+
+func serveSOCKSUDP(parent context.Context, control net.Conn, requestedHost string, requestedPort int, factory udpAssociationFactory, reply func(byte)) {
+	remoteTCP, ok := control.RemoteAddr().(*net.TCPAddr)
+	if !ok || remoteTCP.IP == nil {
+		reply(1)
+		return
+	}
+	localRelay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		reply(1)
+		return
+	}
+	upstreamControl, upstreamRelay, err := factory(parent)
+	if err != nil {
+		localRelay.Close()
+		reply(4)
+		log.Printf("MTS Link UDP association failed: %v", err)
+		return
+	}
+	defer localRelay.Close()
+	defer upstreamControl.Close()
+	defer upstreamRelay.Close()
+	bound := localRelay.LocalAddr().(*net.UDPAddr)
+	if _, err := control.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, byte(bound.Port >> 8), byte(bound.Port)}); err != nil {
+		return
+	}
+
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	var peerMu sync.RWMutex
+	var lastPeer *net.UDPAddr
+	go func() {
+		var one [1]byte
+		_, _ = control.Read(one[:])
+		cancel()
+	}()
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, source, readErr := localRelay.ReadFromUDP(buf)
+			if readErr != nil {
+				cancel()
+				return
+			}
+			if !source.IP.Equal(remoteTCP.IP) {
+				continue
+			}
+			if requestedPort != 0 && source.Port != requestedPort {
+				continue
+			}
+			if requestedHost != "" {
+				requestedIP := net.ParseIP(requestedHost)
+				if requestedIP != nil && !requestedIP.IsUnspecified() && !requestedIP.Equal(source.IP) {
+					continue
+				}
+			}
+			peerMu.Lock()
+			copyAddr := *source
+			copyAddr.IP = append(net.IP(nil), source.IP...)
+			lastPeer = &copyAddr
+			peerMu.Unlock()
+			if _, writeErr := upstreamRelay.Write(buf[:n]); writeErr != nil {
+				log.Printf("MTS Link UDP relay send failed: %v", writeErr)
+				cancel()
+				return
+			}
+		}
+	}()
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, readErr := upstreamRelay.Read(buf)
+			if readErr != nil {
+				cancel()
+				return
+			}
+			peerMu.RLock()
+			peer := lastPeer
+			peerMu.RUnlock()
+			if peer != nil {
+				if _, writeErr := localRelay.WriteToUDP(buf[:n], peer); writeErr != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	<-ctx.Done()
+}
+
 
 // Preserve bytes already buffered by net/http after CONNECT (e.g. TLS ClientHello).
 type bufferedConn struct {
