@@ -38,6 +38,8 @@ jobs:
           node-version: "22.12.0"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
+      - name: Resolve Go dependencies
+        run: go mod tidy
       - name: Test packet proxy and MTS backend
         run: |
           go test ./internal/...
