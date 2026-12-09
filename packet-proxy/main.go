@@ -30,7 +30,8 @@ func main() {
 	dns := flag.String("dns", "1.1.1.1", "Tunnel DNS IPv4, comma separated")
 	socks := flag.String("socks", "127.0.0.1:1080", "SOCKS5 listener")
 	web := flag.String("http", "127.0.0.1:8080", "HTTP proxy listener")
-	mode := flag.String("mode", "proxy", "proxy or tun")
+	mode := flag.String("mode", "proxy", "proxy, tun, or mts-proxy")
+	upstreamSocks := flag.String("upstream-socks", "", "Loopback SOCKS5 server used by MTS Link proxy mode")
 	bypass := flag.String("bypass-ip", "", "Physical IPv4 destinations outside TUN")
 	parent := flag.Int("parent-pid", 0, "Parent GUI process")
 	systemProxy := flag.Bool("system-proxy", false, "Set Windows system proxy after readiness")
@@ -56,22 +57,123 @@ func main() {
 	defer controller.restore()
 	go watchCommands(cancel, controller)
 	go watchParentProcess(uint32(*parent), cancel)
-	ready := func(dial dialer) error { return runProxies(ctx, cancel, *socks, *web, dial, controller) }
 	var err error
-	if *mode == "tun" {
-		err = runTunMode(ctx, *core, *ip, *dns, *bypass, *tunUDS, *parent, func() error {
-			d := &net.Dialer{Timeout: 25 * time.Second}
-			return ready(d.DialContext)
-		})
-	} else if *mode == "proxy" {
-		err = runProxyMode(ctx, cancel, core, ip, dns, socks, web, ready)
+	if *mode == "mts-proxy" {
+		if err = loopback(*upstreamSocks); err == nil {
+			err = runProxies(ctx, cancel, *socks, *web, socks5Dialer(*upstreamSocks), controller, "MTS_PROXY_READY")
+		}
 	} else {
-		err = fmt.Errorf("unknown mode %q", *mode)
+		ready := func(dial dialer) error { return runProxies(ctx, cancel, *socks, *web, dial, controller, "PROXY_READY") }
+		if *mode == "tun" {
+			err = runTunMode(ctx, *core, *ip, *dns, *bypass, *tunUDS, *parent, func() error {
+				d := &net.Dialer{Timeout: 25 * time.Second}
+				return ready(d.DialContext)
+			})
+		} else if *mode == "proxy" {
+			err = runProxyMode(ctx, cancel, core, ip, dns, socks, web, ready)
+		} else {
+			err = fmt.Errorf("unknown mode %q", *mode)
+		}
 	}
 	if err != nil {
 		log.Print(err)
 		controller.restore()
 		os.Exit(1)
+	}
+}
+
+
+func socks5Dialer(upstream string) dialer {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := (&net.Dialer{Timeout: 25 * time.Second}).DialContext(ctx, "tcp4", upstream)
+		if err != nil {
+			return nil, fmt.Errorf("MTS Link SOCKS5 unavailable: %w", err)
+		}
+		fail := func(err error) (net.Conn, error) {
+			conn.Close()
+			return nil, err
+		}
+		deadline := time.Now().Add(25 * time.Second)
+		if value, ok := ctx.Deadline(); ok && value.Before(deadline) {
+			deadline = value
+		}
+		if err := conn.SetDeadline(deadline); err != nil {
+			return fail(err)
+		}
+		if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
+			return fail(fmt.Errorf("MTS Link SOCKS5 greeting: %w", err))
+		}
+		var greeting [2]byte
+		if _, err := io.ReadFull(conn, greeting[:]); err != nil {
+			return fail(fmt.Errorf("MTS Link SOCKS5 greeting reply: %w", err))
+		}
+		if greeting[0] != 5 || greeting[1] != 0 {
+			return fail(errors.New("MTS Link SOCKS5 does not accept unauthenticated local clients"))
+		}
+		host, portText, err := net.SplitHostPort(address)
+		if err != nil || host == "" {
+			return fail(fmt.Errorf("invalid SOCKS5 destination"))
+		}
+		port, err := strconv.Atoi(portText)
+		if err != nil || port < 1 || port > 65535 {
+			return fail(fmt.Errorf("invalid destination port"))
+		}
+		request := []byte{5, 1, 0}
+		if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
+			request = append(request, 1)
+			request = append(request, ip.To4()...)
+		} else if ip := net.ParseIP(host); ip != nil && ip.To16() != nil {
+			request = append(request, 4)
+			request = append(request, ip.To16()...)
+		} else {
+			if len(host) == 0 || len(host) > 255 {
+				return fail(errors.New("invalid destination hostname"))
+			}
+			request = append(request, 3, byte(len(host)))
+			request = append(request, host...)
+		}
+		request = append(request, byte(port>>8), byte(port))
+		if _, err := conn.Write(request); err != nil {
+			return fail(fmt.Errorf("MTS Link SOCKS5 CONNECT: %w", err))
+		}
+		var response [4]byte
+		if _, err := io.ReadFull(conn, response[:]); err != nil {
+			return fail(fmt.Errorf("MTS Link SOCKS5 CONNECT reply: %w", err))
+		}
+		if response[0] != 5 || response[1] != 0 {
+			return fail(fmt.Errorf("MTS Link SOCKS5 CONNECT rejected (code %d)", response[1]))
+		}
+		switch response[3] {
+		case 1:
+			var bound [4]byte
+			if _, err := io.ReadFull(conn, bound[:]); err != nil {
+				return fail(err)
+			}
+		case 4:
+			var bound [16]byte
+			if _, err := io.ReadFull(conn, bound[:]); err != nil {
+				return fail(err)
+			}
+		case 3:
+			var size [1]byte
+			if _, err := io.ReadFull(conn, size[:]); err != nil {
+				return fail(err)
+			}
+			bound := make([]byte, int(size[0]))
+			if _, err := io.ReadFull(conn, bound); err != nil {
+				return fail(err)
+			}
+		default:
+			return fail(errors.New("MTS Link SOCKS5 returned an unknown address type"))
+		}
+		var boundPort [2]byte
+		if _, err := io.ReadFull(conn, boundPort[:]); err != nil {
+			return fail(err)
+		}
+		if err := conn.SetDeadline(time.Time{}); err != nil {
+			return fail(err)
+		}
+		return conn, nil
 	}
 }
 
@@ -153,7 +255,7 @@ func runProxyMode(ctx context.Context, cancel context.CancelFunc, core, ip, dns,
 	return nil
 }
 
-func runProxies(ctx context.Context, cancel context.CancelFunc, socks, web string, dial dialer, controller *proxyController) error {
+func runProxies(ctx context.Context, cancel context.CancelFunc, socks, web string, dial dialer, controller *proxyController, readyMessage string) error {
 	if err := loopback(socks); err != nil {
 		return err
 	}
@@ -192,7 +294,7 @@ func runProxies(ctx context.Context, cancel context.CancelFunc, socks, web strin
 		cancel()
 		return err
 	}
-	fmt.Printf("PROXY_READY SOCKS5=%s HTTP=%s\n", socks, web)
+	fmt.Printf("%s SOCKS5=%s HTTP=%s\n", readyMessage, socks, web)
 	return nil
 }
 
