@@ -30,6 +30,7 @@ type Profile struct {
 	Password      string `json:"password"`
 	Hashes        string `json:"hashes"`
 	Proxy         string `json:"proxy"`
+	ProxyScheme   string `json:"proxy_scheme"`
 	ProxyUser     string `json:"proxy_user"`
 	ProxyPassword string `json:"proxy_password"`
 	SocksPort     string `json:"socks_port"`
@@ -49,7 +50,7 @@ func DefaultProfile() Profile {
 	return Profile{
 		Provider: "mtslink", MTSProfile: "", Transport: "vp8channel",
 		FPS: "30", BatchSize: "64", ICEMode: "tcp", UDPRelay: "1",
-		Role: "client", Proxy: "10.0.0.1:3128",
+		Role: "client", Proxy: "", ProxyScheme: "http",
 		SocksPort: "1080", HTTPPort: "8080", Workers: "6",
 		Obfs: "unified", SRTP: "auto", Generation: "0",
 		InternetMode: "direct", SystemProxy: "0", Tun: "0",
@@ -120,6 +121,20 @@ func (p Profile) ValidateMTS() error {
 	}
 	if p.SystemProxy != "0" && p.SystemProxy != "1" {
 		return errors.New("Неверное значение системного прокси.")
+	}
+	if p.InternetMode != "" && p.InternetMode != "direct" && p.InternetMode != "proxy" {
+		return errors.New("Выберите прямое подключение или внешний HTTP/HTTPS-прокси.")
+	}
+	if p.InternetMode == "proxy" {
+		if _, _, err := Address(p.Proxy); err != nil {
+			return fmt.Errorf("Внешний прокси: %w", err)
+		}
+		if p.ProxyScheme != "http" && p.ProxyScheme != "https" {
+			return errors.New("Тип внешнего прокси должен быть HTTP или HTTPS.")
+		}
+		if strings.ContainsAny(p.ProxyUser+p.ProxyPassword, "\\r\\n") {
+			return errors.New("Логин и пароль прокси не должны содержать переводы строк.")
+		}
 	}
 	ports := []string{p.SocksPort, p.HTTPPort}
 	parsed := make([]int, 0, len(ports))
