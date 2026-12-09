@@ -19,7 +19,7 @@
  let state:State={status:'offline',message:'Готов к подключению',active:0,upload:0,download:0,ip:'',ready:false,logs:[],revision:0,update:null,updateChecking:false,updateMessage:''};
  let modal:Update|null=null;
  let dismissed='';
- let manualUpdate=false;
+ 
  let saveTimer:ReturnType<typeof setTimeout>;
  let saveRevision=0;
  let saveChain=Promise.resolve();
@@ -93,7 +93,6 @@
   catch(e){error=String(e);}
  }
  async function checkUpdates(){
-  manualUpdate=true;
   state={...state,updateChecking:true};
   await flush();
   await backend().CheckUpdates();
@@ -151,7 +150,7 @@
      </div>
      <div class="corporate-row">
       <div><strong>Транспорт</strong><span>VP8Channel · ICE {profile.ice_mode.toUpperCase()} · UDP relay {profile.udp_relay==='1'?'включён':'выключен'}</span></div>
-      <span class="status-badge online">MTS Link</span>
+      <span class="tiny">MTS Link</span>
      </div>
     </section>
     <aside class="card session-card">
@@ -177,7 +176,7 @@
    <div class="settings-grid">
     <section class="card settings-card">
      <h2>Профиль MTS Link</h2><p>Вставьте полную ссылку профиля olcRTC с адресом комнаты и ключом.</p>
-     <label class="field"><span>Профиль подключения</span><textarea disabled={running} rows="4" bind:value={profile.mts_profile} on:input={dirty} spellcheck="false" autocomplete="off" placeholder="olcrtc://mtslink?vp8channel@https://…#64-символьный-ключ"></textarea><small>Ключ является секретом. Он сохраняется в локальном profile.json и не выводится в журнал.</small></label>
+     <Fields disabled={running} bind:profile changed={dirty} fields={[{key:'mts_profile',label:'Профиль olcRTC',secret:true,hint:'Вставьте olcrtc://mtslink?...; ключ хранится в локальном profile.json.'}]}/>
     </section>
     <section class="card settings-card">
      <h2>Транспорт и ICE</h2><p>Для MTS Link используется проверенный видеотранспорт VP8Channel.</p>
