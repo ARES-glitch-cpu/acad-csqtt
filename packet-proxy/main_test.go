@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -166,6 +167,123 @@ func TestLoopbackOnly(t *testing.T) {
 	}
 	if err := loopback("127.0.0.1:1080"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+
+func TestSOCKSUDPAssociationRelaysThroughUpstreamMTSLink(t *testing.T) {
+	upstreamUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstreamUDP.Close()
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, source, readErr := upstreamUDP.ReadFromUDP(buf)
+			if readErr != nil {
+				return
+			}
+			_, _ = upstreamUDP.WriteToUDP(buf[:n], source)
+		}
+	}()
+
+	upstreamTCP, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstreamTCP.Close()
+	go func() {
+		conn, acceptErr := upstreamTCP.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		var greeting [3]byte
+		if _, readErr := io.ReadFull(conn, greeting[:]); readErr != nil {
+			return
+		}
+		_, _ = conn.Write([]byte{5, 0})
+		var associate [10]byte
+		if _, readErr := io.ReadFull(conn, associate[:]); readErr != nil {
+			return
+		}
+		if associate[0] != 5 || associate[1] != 3 {
+			return
+		}
+		port := upstreamUDP.LocalAddr().(*net.UDPAddr).Port
+		response := []byte{5, 0, 0, 1, 127, 0, 0, 1, byte(port >> 8), byte(port)}
+		_, _ = conn.Write(response)
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	localTCP, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localTCP.Close()
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		conn, acceptErr := localTCP.Accept()
+		if acceptErr == nil {
+			serveSOCKS(parent, conn, func(context.Context, string, string) (net.Conn, error) {
+				return nil, errors.New("TCP CONNECT is not part of this test")
+			}, func(ctx context.Context) (net.Conn, *net.UDPConn, error) {
+				return socks5UDPAssociate(ctx, upstreamTCP.Addr().String())
+			})
+		}
+	}()
+
+	clientUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientUDP.Close()
+
+	control, err := net.DialTimeout("tcp4", localTCP.Addr().String(), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	if err := control.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var method [2]byte
+	if _, err := io.ReadFull(control, method[:]); err != nil || method != [2]byte{5, 0} {
+		t.Fatalf("SOCKS greeting reply %v: %v", method, err)
+	}
+	clientPort := clientUDP.LocalAddr().(*net.UDPAddr).Port
+	request := []byte{5, 3, 0, 1, 127, 0, 0, 1, byte(clientPort >> 8), byte(clientPort)}
+	if _, err := control.Write(request); err != nil {
+		t.Fatal(err)
+	}
+	var bindReply [10]byte
+	if _, err := io.ReadFull(control, bindReply[:]); err != nil {
+		t.Fatal(err)
+	}
+	if bindReply[0] != 5 || bindReply[1] != 0 || bindReply[3] != 1 {
+		t.Fatalf("UDP ASSOCIATE was rejected: %v", bindReply)
+	}
+	localPort := int(bindReply[8])<<8 | int(bindReply[9])
+	packet := []byte{0, 0, 0, 1, 8, 8, 8, 8, 0, 53, 'h', 'e', 'l', 'l', 'o'}
+	if _, err := clientUDP.WriteToUDP(packet, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: localPort}); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 65535)
+	if err := clientUDP.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err := clientUDP.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("UDP reply did not come back through MTS Link SOCKS relay: %v", err)
+	}
+	if string(buf[:n]) != string(packet) {
+		t.Fatalf("unexpected UDP relay packet: %v", buf[:n])
 	}
 }
 
