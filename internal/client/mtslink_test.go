@@ -91,6 +91,23 @@ func TestMTSLinkCommandKeepsSecretsOutOfArgumentsAndUsesPrivateEnvironment(t *te
 	}
 }
 
+func TestMTSLinkCommandAddsAuthenticatedHTTPProxy(t *testing.T) {
+	p := DefaultProfile()
+	p.MTSProfile = testMTSURI
+	p.InternetMode = "proxy"
+	p.ProxyScheme = "http"
+	p.Proxy = "192.0.2.10:8080"
+	p.ProxyUser = "test user"
+	p.ProxyPassword = "p@ss:word"
+	_, env, err := MTSLinkCommand(t.TempDir(), p, 10888)
+	if err != nil { t.Fatal(err) }
+	joined := strings.Join(env, "\\n")
+	if !strings.Contains(joined, "HTTP_PROXY=http://test+user:p%40ss%3Aword@192.0.2.10:8080") ||
+		!strings.Contains(joined, "HTTPS_PROXY=http://test+user:p%40ss%3Aword@192.0.2.10:8080") {
+		t.Fatalf("authenticated HTTP proxy was not encoded in child environment: %s", joined)
+	}
+}
+ 
 func TestMTSProfileValidationAndTUNSafety(t *testing.T) {
 	p := DefaultProfile()
 	p.MTSProfile = testMTSURI
