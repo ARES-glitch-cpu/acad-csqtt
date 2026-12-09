@@ -87,6 +87,9 @@ func MTSLinkCommand(directory string, p Profile, socksPort int) ([]string, []str
 	if err != nil {
 		return nil, nil, err
 	}
+	if p.InternetMode == "proxy" && p.ICEMode != "tcp" {
+		return nil, nil, fmt.Errorf("Для корпоративного HTTP/HTTPS-прокси выберите ICE TCP: UDP через HTTP CONNECT не передаётся.")
+	}
 	room, err := parsed.WithICE(p.ICEMode)
 	if err != nil {
 		return nil, nil, err
