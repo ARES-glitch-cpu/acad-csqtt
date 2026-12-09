@@ -1,0 +1,305 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/xjasonlyu/tun2socks/v2/engine"
+)
+
+const (
+	mtsTunName = "CSQTT-MTS"
+	mtsTunIP   = "198.18.0.1"
+)
+
+// runMTSProxyTUNMode starts the local MTS SOCKS/HTTP endpoints and routes the
+// Windows IP stack through tun2socks -> local SOCKS5 -> olcRTC. The corporate
+// HTTP proxy remains outside TUN so olcRTC's signaling/ICE sockets cannot
+// loop back into their own tunnel.
+func runMTSProxyTUNMode(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	upstreamSocks, socks, web, bypassIP, dns string,
+	maxStreams int,
+	controller *proxyController,
+) error {
+	if err := requireElevated(); err != nil {
+		return err
+	}
+	if err := recoverMtsTunStateOnlyIfOrphaned(); err != nil {
+		return fmt.Errorf("не удалось очистить предыдущую TUN-сессию MTS: %w", err)
+	}
+	for _, endpoint := range []string{upstreamSocks, socks, web} {
+		if err := loopback(endpoint); err != nil {
+			return err
+		}
+	}
+	bypassIPs, err := parseBypassIPs(bypassIP)
+	if err != nil {
+		return fmt.Errorf("корпоративный прокси должен быть исключён из TUN: %w", err)
+	}
+	dnsServers, err := parseDNSServers(dns)
+	if err != nil {
+		return err
+	}
+	if maxStreams < 1 || maxStreams > 2048 {
+		return errors.New("лимит одновременных потоков должен быть от 1 до 2048")
+	}
+
+	// TUN and the Windows system-proxy registry setting are mutually exclusive.
+	if err := controller.setEnabled(false); err != nil {
+		return fmt.Errorf("не удалось отключить системный прокси перед TUN: %w", err)
+	}
+	baseDial := withStreamLimit(socks5Dialer(upstreamSocks), maxStreams)
+	err = runProxies(
+		ctx,
+		cancel,
+		socks,
+		web,
+		baseDial,
+		controller,
+		"MTS_PROXY_LISTENING",
+		func(ctx context.Context) (net.Conn, *net.UDPConn, error) {
+			return socks5UDPAssociate(ctx, upstreamSocks)
+		},
+	)
+	if err != nil {
+		return err
+	}
+
+	// The tun2socks engine uses the helper's own loopback SOCKS listener. This
+	// keeps stream limits, counters, TCP and UDP relay handling on one path.
+	engine.Insert(&engine.Key{
+		MTU:      tunMTU,
+		Proxy:    "socks5://" + socks,
+		Device:   "tun://" + mtsTunName,
+		LogLevel: "error",
+	})
+	engine.Start()
+	engineStarted := true
+	defer func() {
+		if engineStarted {
+			engine.Stop()
+		}
+	}()
+
+	iface, err := waitForInterface(mtsTunName, 15*time.Second)
+	if err != nil {
+		return fmt.Errorf("Windows не зарегистрировала Wintun для MTS Link: %w", err)
+	}
+
+	bypassRoutes := make([]tunBypassRoute, 0, len(bypassIPs))
+	for _, address := range bypassIPs {
+		physical, routeErr := findBestIPv4Route(address)
+		if routeErr != nil {
+			return fmt.Errorf("не удалось определить физический маршрут к корпоративному прокси %s: %w", address, routeErr)
+		}
+		bypassRoutes = append(bypassRoutes, tunBypassRoute{
+			IP: address.String(), Gateway: physical.Gateway,
+			InterfaceIndex: physical.InterfaceIndex,
+			AddRoute:       physical.PrefixLength < 32,
+		})
+	}
+
+	state := tunRecoveryState{
+		InterfaceName:  iface.Name,
+		InterfaceIndex: iface.Index,
+		BypassRoutes:   bypassRoutes,
+		DNSIPs:         dnsServers,
+		HelperPID:      uint32(os.Getpid()),
+	}
+	stateFile, err := writeMtsTunRecoveryState(state)
+	if err != nil {
+		return err
+	}
+	cleanupNeeded := true
+	defer func() {
+		if cleanupNeeded {
+			if cleanupErr := cleanupTunState(state, stateFile); cleanupErr != nil {
+				fmt.Fprintln(os.Stderr, "MTS TUN cleanup warning:", cleanupErr)
+			}
+		}
+	}()
+
+	if err := runNetsh("interface", "ipv4", "set", "address",
+		"name="+iface.Name, "source=static", "address="+mtsTunIP,
+		"mask=255.255.255.255", "gateway=none", "store=active"); err != nil {
+		return fmt.Errorf("не удалось назначить IPv4 для MTS TUN: %w", err)
+	}
+	if err := setTunDNS(iface.Name, dnsServers); err != nil {
+		return fmt.Errorf("не удалось настроить DNS MTS TUN: %w", err)
+	}
+	if err := runNetsh("interface", "ipv4", "set", "interface", "interface="+iface.Name, "metric=1"); err != nil {
+		return err
+	}
+
+	// Capture IPv6 too: the MTS carrier is IPv4/ICE-TCP here, so IPv6 packets
+	// are kept inside the virtual adapter instead of silently bypassing TUN.
+	if err := runNetsh("interface", "ipv6", "add", "address", "interface="+iface.Name, "address=fd73:6373:7174::2", "store=active"); err != nil {
+		return err
+	}
+	for _, prefix := range []string{"::/1", "8000::/1"} {
+		if err := runNetsh("interface", "ipv6", "add", "route", prefix, iface.Name, "metric=1", "store=active"); err != nil {
+			return err
+		}
+	}
+	if err := runNetsh("interface", "ipv6", "set", "interface", "interface="+iface.Name, "metric=1", "store=active"); err != nil {
+		return err
+	}
+
+	// Pin the corporate proxy to its original physical gateway before adding
+	// the default routes through Wintun. This avoids a route-to-self loop.
+	for _, route := range bypassRoutes {
+		if !route.AddRoute {
+			continue
+		}
+		gateway := route.Gateway
+		if gateway == "" {
+			gateway = "0.0.0.0"
+		}
+		if err := runRoute("ADD", route.IP, "MASK", "255.255.255.255",
+			gateway, "METRIC", "1", "IF", strconv.Itoa(route.InterfaceIndex)); err != nil {
+			return fmt.Errorf("не удалось закрепить корпоративный прокси вне TUN: %w", err)
+		}
+	}
+
+	if err := runRoute("ADD", "0.0.0.0", "MASK", "128.0.0.0",
+		"0.0.0.0", "METRIC", "1", "IF", strconv.Itoa(iface.Index)); err != nil {
+		return fmt.Errorf("не удалось добавить первый маршрут MTS TUN: %w", err)
+	}
+	if err := runRoute("ADD", "128.0.0.0", "MASK", "128.0.0.0",
+		"0.0.0.0", "METRIC", "1", "IF", strconv.Itoa(iface.Index)); err != nil {
+		return fmt.Errorf("не удалось добавить второй маршрут MTS TUN: %w", err)
+	}
+	for _, server := range dnsServers {
+		if bypassIPContains(bypassIPs, server) {
+			continue
+		}
+		if err := runRoute("ADD", server, "MASK", "255.255.255.255",
+			"0.0.0.0", "METRIC", "1", "IF", strconv.Itoa(iface.Index)); err != nil {
+			return fmt.Errorf("не удалось направить DNS %s в MTS TUN: %w", server, err)
+		}
+	}
+
+	go reportMTSStats(ctx)
+	fmt.Printf("MTS_TUN_READY interface=%s socks=%s dns=%s bypass=%s max_streams=%d\n",
+		iface.Name, socks, strings.Join(dnsServers, ","), strings.Join(bypassIPStrings(bypassIPs), ","), maxStreams)
+
+	<-ctx.Done()
+
+	// Remove routes and reset the adapter while it is still present. Then stop
+	// the userspace stack, which closes the Wintun device.
+	if err := cleanupTunState(state, stateFile); err != nil {
+		return fmt.Errorf("ошибка восстановления сетевых настроек после MTS TUN: %w", err)
+	}
+	cleanupNeeded = false
+	engine.Stop()
+	engineStarted = false
+	fmt.Println("MTS_TUN_STOPPED")
+	return nil
+}
+
+func bypassIPStrings(values []netip.Addr) []string {
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		out = append(out, value.String())
+	}
+	return out
+}
+
+func mtsTunStatePath() (string, error) {
+	base := os.Getenv("LOCALAPPDATA")
+	if base == "" {
+		var err error
+		base, err = os.UserConfigDir()
+		if err != nil {
+			return "", err
+		}
+	}
+	directory := filepath.Join(base, "CSQTT-MTS")
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return "", err
+	}
+	return filepath.Join(directory, "tun-state.json"), nil
+}
+
+func writeMtsTunRecoveryState(state tunRecoveryState) (string, error) {
+	path, err := mtsTunStatePath()
+	if err != nil {
+		return "", err
+	}
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	temp := path + ".tmp"
+	if err := os.WriteFile(temp, data, 0600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(temp, path); err != nil {
+		_ = os.Remove(temp)
+		return "", err
+	}
+	return path, nil
+}
+
+func recoverMtsTunState() (bool, error) {
+	path, err := mtsTunStatePath()
+	if err != nil {
+		return false, err
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var state tunRecoveryState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return false, fmt.Errorf("повреждён файл восстановления MTS TUN: %w", err)
+	}
+	if state.HelperPID != 0 && processIsRunning(state.HelperPID) {
+		return false, nil
+	}
+	if err := cleanupTunState(state, path); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func recoverMtsTunStateOnlyIfOrphaned() error {
+	recovered, err := recoverMtsTunState()
+	if err != nil || recovered {
+		return err
+	}
+	path, pathErr := mtsTunStatePath()
+	if pathErr != nil {
+		return pathErr
+	}
+	data, readErr := os.ReadFile(path)
+	if errors.Is(readErr, os.ErrNotExist) {
+		return nil
+	}
+	if readErr != nil {
+		return readErr
+	}
+	var state tunRecoveryState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return err
+	}
+	if state.HelperPID != 0 && processIsRunning(state.HelperPID) {
+		return errors.New("обнаружен другой активный MTS TUN-сеанс")
+	}
+	return nil
+}
