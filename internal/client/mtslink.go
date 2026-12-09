@@ -117,7 +117,8 @@ func MTSLinkCommand(directory string, p Profile, socksPort int) ([]string, []str
 		switch key {
 		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
 			"OLCRTC_ROOM", "OLCRTC_KEY", "OLCRTC_DNS", "OLCRTC_FPS",
-			"OLCRTC_BATCH_SIZE", "OLCRTC_UDP", "OLCRTC_SOCKS_PORT":
+			"OLCRTC_BATCH_SIZE", "OLCRTC_UDP", "OLCRTC_SOCKS_PORT",
+			"OLCRTC_PROXY_USER", "OLCRTC_PROXY_PASSWORD":
 			continue
 		}
 		env = append(env, item)
