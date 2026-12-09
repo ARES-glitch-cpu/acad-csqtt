@@ -370,3 +370,86 @@ func TestMTSProxyModeStaysAliveUntilStopped(t *testing.T) {
 		t.Fatal("MTS proxy helper did not stop after cancellation")
 	}
 }
+
+
+func TestMTSStreamLimitReleasesSlotOnClose(t *testing.T) {
+	var servers []net.Conn
+	base := func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		servers = append(servers, server)
+		return client, nil
+	}
+	defer func() {
+		for _, server := range servers {
+			_ = server.Close()
+		}
+	}()
+
+	dial := withStreamLimit(base, 1)
+	first, err := dial(context.Background(), "tcp", "example.test:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dial(context.Background(), "tcp", "example.test:443"); err == nil {
+		t.Fatal("second stream exceeded configured limit")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := dial(context.Background(), "tcp", "example.test:443")
+	if err != nil {
+		t.Fatalf("slot was not released after close: %v", err)
+	}
+	_ = second.Close()
+}
+
+func TestMTSBridgeCountsLiveTraffic(t *testing.T) {
+	uploadBefore := mtsTraffic.upload.Load()
+	downloadBefore := mtsTraffic.download.Load()
+	activeBefore := mtsTraffic.active.Load()
+
+	client, browser := net.Pipe()
+	remote, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		bridge(client, remote)
+		close(done)
+	}()
+
+	_ = browser.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = server.SetDeadline(time.Now().Add(2 * time.Second))
+	go func() { _, _ = browser.Write([]byte("upload-data")) }()
+	uploaded := make([]byte, len("upload-data"))
+	if _, err := io.ReadFull(server, uploaded); err != nil {
+		t.Fatal(err)
+	}
+	if string(uploaded) != "upload-data" {
+		t.Fatalf("unexpected uploaded payload: %q", uploaded)
+	}
+	if _, err := server.Write([]byte("download-data")); err != nil {
+		t.Fatal(err)
+	}
+	downloaded := make([]byte, len("download-data"))
+	if _, err := io.ReadFull(browser, downloaded); err != nil {
+		t.Fatal(err)
+	}
+	if string(downloaded) != "download-data" {
+		t.Fatalf("unexpected downloaded payload: %q", downloaded)
+	}
+	_ = browser.Close()
+	_ = server.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("bridge did not close")
+	}
+	if got := mtsTraffic.active.Load(); got != activeBefore {
+		t.Fatalf("active streams leaked: before=%d after=%d", activeBefore, got)
+	}
+	if got := mtsTraffic.upload.Load() - uploadBefore; got != uint64(len("upload-data")) {
+		t.Fatalf("upload counter=%d", got)
+	}
+	if got := mtsTraffic.download.Load() - downloadBefore; got != uint64(len("download-data")) {
+		t.Fatalf("download counter=%d", got)
+	}
+}
