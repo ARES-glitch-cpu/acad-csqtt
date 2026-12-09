@@ -59,6 +59,7 @@ type Manager struct {
 	session             uint64
 	profile             Profile
 	port                int
+	upstreamPort        int
 	configIP, configDNS string
 	ready               bool
 	internetChecking    bool
@@ -151,6 +152,9 @@ func (m *Manager) launch(args, env []string, kind string, session uint64) (*proc
 	return p, nil
 }
 func (m *Manager) Start(p Profile) error {
+	if p.Provider == "mtslink" {
+		return m.startMTS(p)
+	}
 	hashes, e := p.Validate()
 	if e != nil {
 		return e
@@ -210,11 +214,92 @@ func (m *Manager) Start(p Profile) error {
 	m.log("Подключение CSQTT · TURN TCP / 443")
 	return nil
 }
+
+func (m *Manager) startMTS(p Profile) error {
+	if err := p.ValidateMTS(); err != nil {
+		return err
+	}
+	for _, name := range []string{MTSBinaryName(), HelperBinaryName()} {
+		if _, err := os.Stat(filepath.Join(m.Directory, "bin", name)); err != nil {
+			return fmt.Errorf("Не найден bin/%s. Распакуйте архив MTS Link целиком.", name)
+		}
+	}
+	for _, port := range []string{p.SocksPort, p.HTTPPort} {
+		listener, err := net.Listen("tcp4", "127.0.0.1:"+port)
+		if err != nil {
+			return fmt.Errorf("Локальный порт %s занят.", port)
+		}
+		listener.Close()
+	}
+	upstreamPort, err := availableLoopbackTCPPort()
+	if err != nil {
+		return fmt.Errorf("Не удалось выбрать внутренний SOCKS-порт: %w", err)
+	}
+	args, env, err := MTSLinkCommand(m.Directory, p, upstreamPort)
+	if err != nil {
+		return err
+	}
+	parsed, err := ParseMTSLinkProfile(p.MTSProfile)
+	if err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.core != nil || m.state.Status == "stopping" {
+		return errors.New("Дождитесь завершения текущего подключения.")
+	}
+	m.session++
+	m.profile = p
+	m.upstreamPort = upstreamPort
+	m.ready = false
+	m.internetChecking = false
+	m.configIP = ""
+	m.configDNS = ""
+	m.bypass = nil
+	m.secrets = []string{p.MTSProfile, parsed.Key}
+	m.state.Ready = false
+	m.state.IP = ""
+	m.state.Active = 0
+	m.state.Upload = 0
+	m.state.Download = 0
+	m.core, err = m.launch(args, env, "mtslink", m.session)
+	if err != nil {
+		return fmt.Errorf("Не удалось запустить MTS Link: %w", err)
+	}
+	m.set("connecting", "Подключаюсь к комнате МТС Линк…")
+	m.log("Запущен olcRTC · MTS Link · VP8Channel · ICE "+p.ICEMode)
+	return nil
+}
+
 func (m *Manager) helperLocked() {
-	if m.helper != nil || !m.ready || m.configIP == "" || m.core == nil || m.state.Status == "stopping" {
+	if m.helper != nil || !m.ready || m.core == nil || m.state.Status == "stopping" {
 		return
 	}
 	p := m.profile
+	if p.Provider == "mtslink" {
+		args := []string{
+			filepath.Join(m.Directory, "bin", HelperBinaryName()),
+			"--mode", "mts-proxy",
+			"--upstream-socks", fmt.Sprintf("127.0.0.1:%d", m.upstreamPort),
+			"--socks", "127.0.0.1:" + p.SocksPort,
+			"--http", "127.0.0.1:" + p.HTTPPort,
+			"--parent-pid", fmt.Sprint(os.Getpid()),
+			"--system-proxy=" + fmt.Sprint(p.SystemProxy == "1"),
+		}
+		helper, err := m.launch(args, os.Environ(), "helper", m.session)
+		if err != nil {
+			m.log("Не удалось запустить локальные прокси для MTS Link.")
+			go m.Stop()
+			return
+		}
+		m.helper = helper
+		m.log("MTS Link готов. Поднимаю локальные SOCKS5 и HTTP-прокси.")
+		return
+	}
+	if m.configIP == "" {
+		return
+	}
 	dns := strings.TrimSpace(p.DNS)
 	if dns == "" { dns = m.configDNS }
 	args := []string{filepath.Join(m.Directory, "bin", HelperBinaryName()), "--core", fmt.Sprintf("127.0.0.1:%d", m.port), "--ip", m.configIP, "--dns", dns, "--socks", "127.0.0.1:" + p.SocksPort, "--http", "127.0.0.1:" + p.HTTPPort, "--parent-pid", fmt.Sprint(os.Getpid()), "--system-proxy=" + fmt.Sprint(p.SystemProxy == "1")}
@@ -242,6 +327,17 @@ func (m *Manager) consume(session uint64, kind, line string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if session != m.session {
+		return
+	}
+	if kind == "mtslink" && strings.HasPrefix(line, "MTS_READY ") {
+		m.ready = true
+		m.set("checking", "Соединение с MTS Link установлено. Запускаю локальные прокси…")
+		m.helperLocked()
+		m.log(line)
+		return
+	}
+	if kind == "mtslink" && strings.HasPrefix(line, "MTS_ERROR ") {
+		m.log(line)
 		return
 	}
 	if kind == "core" && strings.HasPrefix(line, "TUN_BYPASS:") {
@@ -309,7 +405,7 @@ func (m *Manager) consume(session uint64, kind, line string) {
 		m.helperLocked()
 		return
 	}
-	if kind == "helper" && strings.HasPrefix(line, "PROXY_READY") {
+	if kind == "helper" && (strings.HasPrefix(line, "PROXY_READY") || strings.HasPrefix(line, "MTS_PROXY_READY")) {
 		m.state.Ready = true
 		m.set("checking", "Проверяю доступ в интернет…")
 		go m.CheckInternet()
@@ -423,7 +519,7 @@ func (m *Manager) CheckInternet() {
 			m.set("unconfirmed", e.Error())
 		} else {
 			m.state.IP = ip
-			m.set("online", "Интернет через CSQTT работает")
+			m.set("online", "Интернет через MTS Link работает")
 		}
 	}
 	m.mu.Unlock()
