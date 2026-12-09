@@ -2,7 +2,10 @@ module csqtt.local/packet-proxy
 
 go 1.27.2
 
-require golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
+require (
+	github.com/xjasonlyu/tun2socks/v2 v2.7.0
+	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
+)
 
 require (
 	github.com/google/btree v1.1.2 // indirect
