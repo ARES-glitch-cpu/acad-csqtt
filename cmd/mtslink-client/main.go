@@ -144,8 +144,7 @@ func runChannel(stop <-chan struct{}, events chan<- channelEvent, channel channe
 		}
 
 		if err := channel.runtime.Start(); err != nil {
-			fmt.Printf("MTS_CHANNEL_ERROR channel=%d start=%v
-", channel.index, err)
+			fmt.Printf("MTS_CHANNEL_ERROR channel=%d start=%v\n", channel.index, err)
 			if !waitRetry(stop, backoff) {
 				return
 			}
@@ -154,8 +153,7 @@ func runChannel(stop <-chan struct{}, events chan<- channelEvent, channel channe
 		}
 		if err := channel.runtime.WaitReady(90000); err != nil {
 			_ = channel.runtime.Stop(10000)
-			fmt.Printf("MTS_CHANNEL_ERROR channel=%d readiness=%v
-", channel.index, err)
+			fmt.Printf("MTS_CHANNEL_ERROR channel=%d readiness=%v\n", channel.index, err)
 			if !waitRetry(stop, backoff) {
 				return
 			}
@@ -184,8 +182,7 @@ func runChannel(stop <-chan struct{}, events chan<- channelEvent, channel channe
 		if !sendChannelEvent(stop, events, channelEvent{index: channel.index, ready: false}) {
 			return
 		}
-		fmt.Printf("MTS_RECONNECTING channel=%d session ended; rejoining room
-", channel.index)
+		fmt.Printf("MTS_RECONNECTING channel=%d session ended; rejoining room\n", channel.index)
 		if !waitRetry(stop, backoff) {
 			return
 		}
@@ -289,22 +286,18 @@ func run() error {
 			ready[event.index-1] = event.ready
 			nowAllReady := allReady()
 			if event.ready {
-				fmt.Printf("MTS_CHANNEL_READY channel=%d socks=127.0.0.1:%d ready=%d/%d
-",
+				fmt.Printf("MTS_CHANNEL_READY channel=%d socks=127.0.0.1:%d ready=%d/%d\n",
 					event.index, runtimes[event.index-1].port, countReady(ready), channels)
 			} else {
-				fmt.Printf("MTS_CHANNEL_DOWN channel=%d ready=%d/%d
-",
+				fmt.Printf("MTS_CHANNEL_DOWN channel=%d ready=%d/%d\n",
 					event.index, countReady(ready), channels)
 			}
 			if !announced && nowAllReady {
-				fmt.Printf("MTS_READY SOCKS5=%s transport=vp8channel ice=%s channels=%d
-",
+				fmt.Printf("MTS_READY SOCKS5=%s transport=vp8channel ice=%s channels=%d\n",
 					strings.Join(portsText, ","), iceFromRoom(room), channels)
 				announced = true
 			} else if announced && !wasAllReady && nowAllReady {
-				fmt.Printf("MTS_CHANNELS_READY ready=%d channels=%d
-", countReady(ready), channels)
+				fmt.Printf("MTS_CHANNELS_READY ready=%d channels=%d\n", countReady(ready), channels)
 			}
 		}
 	}
