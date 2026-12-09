@@ -127,3 +127,29 @@ func TestMTSProfileValidationAndTUNSafety(t *testing.T) {
 		t.Fatal("FPS outside range accepted")
 	}
 }
+
+func TestCorporateHTTPProxyRequiresTCPICE(t *testing.T) {
+	p := DefaultProfile()
+	p.MTSProfile = testMTSURI
+	p.InternetMode = "proxy"
+	p.ProxyScheme = "http"
+	p.Proxy = "192.0.2.10:8080"
+
+	for _, mode := range []string{"udp", "both"} {
+		p.ICEMode = mode
+		if err := p.ValidateMTS(); err == nil {
+			t.Fatalf("ICE mode %q must be rejected with a corporate HTTP proxy", mode)
+		}
+		if _, _, err := MTSLinkCommand(t.TempDir(), p, 10888); err == nil {
+			t.Fatalf("MTSLinkCommand must reject ICE mode %q with a corporate HTTP proxy", mode)
+		}
+	}
+
+	p.ICEMode = "tcp"
+	if err := p.ValidateMTS(); err != nil {
+		t.Fatalf("TCP ICE must be accepted with a corporate HTTP proxy: %v", err)
+	}
+	if _, _, err := MTSLinkCommand(t.TempDir(), p, 10888); err != nil {
+		t.Fatalf("MTSLinkCommand should accept TCP ICE with a corporate HTTP proxy: %v", err)
+	}
+}
