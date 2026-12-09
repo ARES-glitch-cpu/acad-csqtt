@@ -47,27 +47,21 @@ jobs:
           if ($module.Replace.Path -ne "github.com/ARES-glitch-cpu/olcrtc" -or $module.Replace.Version -ne "v0.0.0-20261209124836-c0be2406cbb4") {
             throw "Build is not using the HTTP CONNECT olcRTC fork revision."
           }
-      - name: Prepare Pion ICE HTTP CONNECT overlay
+      - name: Verify local Pion ICE HTTP CONNECT module
         run: |
           $module = go list -m -json github.com/pion/ice/v4 | ConvertFrom-Json
           if ($module.Version -ne "v4.2.7") {
             throw "Unexpected Pion ICE version: $($module.Version)"
           }
-          $goModCache = (go env GOMODCACHE).Trim()
-          $moduleDir = Join-Path $goModCache "github.com\pion\ice\v4@$($module.Version)"
-          $patchDir = Join-Path $PWD "build\pion-ice-proxy"
-          $activeSource = Join-Path $moduleDir "active_tcp.go"
-          $agentSource = Join-Path $moduleDir "agent.go"
-          if (!(Test-Path $activeSource) -or !(Test-Path $agentSource)) {
-            throw "Pion ICE source files were not found in the Go module cache."
+          if ($module.Replace.Path -ne "./build/pion-ice-proxy") {
+            throw "Build is not using the repository's patched Pion ICE module."
           }
-          $overlayPath = Join-Path $PWD "pion-ice-overlay.json"
-          $replace = @{}
-          $replace[(Resolve-Path $activeSource).Path] = (Resolve-Path (Join-Path $patchDir "active_tcp.go")).Path
-          $replace[(Resolve-Path $agentSource).Path] = (Resolve-Path (Join-Path $patchDir "agent.go")).Path
-          @{ Replace = $replace } | ConvertTo-Json -Depth 4 | Set-Content -Path $overlayPath -Encoding utf8
-          Add-Content -Path $env:GITHUB_ENV -Value "GOFLAGS=-overlay=$overlayPath"
-          Write-Host "Pion ICE $($module.Version) active TCP candidates will use the configured HTTP CONNECT dialer."
+          foreach ($file in @("active_tcp.go", "agent.go", "go.mod")) {
+            if (!(Test-Path (Join-Path "build\pion-ice-proxy" $file))) {
+              throw "Patched Pion ICE file is missing: $file"
+            }
+          }
+          Write-Host "Pion ICE $($module.Version) uses the local HTTP CONNECT active-TCP patch."
       - name: Test packet proxy and MTS backend
         run: |
           go test ./internal/...
