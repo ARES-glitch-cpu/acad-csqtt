@@ -257,7 +257,7 @@ func (m *Manager) startMTS(p Profile) error {
 	m.configIP = ""
 	m.configDNS = ""
 	m.bypass = nil
-	m.secrets = []string{p.MTSProfile, parsed.Key}
+	m.secrets = []string{p.MTSProfile, parsed.Key, p.ProxyUser, p.ProxyPassword}
 	m.state.Ready = false
 	m.state.IP = ""
 	m.state.Active = 0
