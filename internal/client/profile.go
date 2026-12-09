@@ -261,6 +261,7 @@ func SaveProfile(directory string, p Profile, remember bool) error {
 	}
 	return os.Rename(temp, path)
 }
+func MTSBinaryName() string { if runtime.GOOS == "windows" { return "mtslink-client.exe" }; return "mtslink-client" }
 func CoreBinaryName() string { if runtime.GOOS == "windows" { return "csqtt-core.exe" }; return "csqtt-core" }
 func HelperBinaryName() string { if runtime.GOOS == "windows" { return "packet-proxy.exe" }; return "packet-proxy" }
 func tunSocketName() string { return fmt.Sprintf("csqtt-tun-%d", os.Getpid()) }
