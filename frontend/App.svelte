@@ -195,7 +195,7 @@
      ]}/>
     </section>
     <section class="card settings-card">
-     <h2>Внешний HTTP/HTTPS-прокси</h2><p>HTTP/HTTPS-прокси применяется к API и HTTP-сигнализации MTS Link. Медиасоединение WebRTC к SFU использует ICE напрямую; обычный HTTP-прокси не переносит UDP/ICE.</p>
+     <h2>Внешний HTTP/HTTPS-прокси</h2><p>Прокси используется для API, HTTP-сигнализации и ICE-TCP через HTTP CONNECT к SFU. Для корпоративной сети выберите ICE TCP. UDP через обычный HTTP-прокси не передаётся.</p>
      <Fields disabled={running} bind:profile changed={dirty} fields={[
       {key:'internet_mode',label:'Использовать внешний прокси',options:['direct','proxy']},
       {key:'proxy_scheme',label:'Тип прокси',options:['http','https']},
@@ -203,7 +203,7 @@
       {key:'proxy_user',label:'Логин'},
       {key:'proxy_password',label:'Пароль',secret:true}
      ]}/>
-     <p class="feedback">Режим direct — подключение без внешнего прокси. Учётные данные сохраняются в локальном profile.json.</p>
+     <p class="feedback">{#if profile.internet_mode==='proxy'}{#if profile.ice_mode==='tcp'}Корпоративный прокси включён: ICE TCP идёт через HTTP CONNECT. При отказе CONNECT прямое подключение не используется.{:else}Для корпоративного HTTP/HTTPS-прокси выберите ICE TCP. UDP и режим TCP + UDP отключены для предотвращения обхода прокси.{/if}{:else}Режим direct — подключение без внешнего прокси. Учётные данные сохраняются в локальном profile.json.{/if}</p>
     </section>
     <section class="card settings-card">
      <h2>Локальные прокси</h2><p>Эти адреса слушают только 127.0.0.1.</p>
