@@ -440,6 +440,10 @@ func serveSOCKS(parent context.Context, client net.Conn, dial dialer, udpFactory
 		return
 	}
 	reply := func(code byte) { client.Write([]byte{5, code, 0, 1, 127, 0, 0, 1, 0, 0}) }
+	if req[1] == 3 && udpFactory == nil {
+		reply(7)
+		return
+	}
 	var host string
 	switch req[3] {
 	case 1:
