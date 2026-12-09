@@ -15,6 +15,10 @@ native Windows launcher, DPAPI profile storage, and local SOCKS5/HTTP proxies.
 
 The packet proxy uses the WireGuard Go netstack package (MIT) and gVisor
 (Apache 2.0); it does not establish a WireGuard connection.
+The Windows TUN helper bundles the official signed Wintun 0.14.1 AMD64 DLL
+from https://www.wintun.net/. The build verifies the vendor archive SHA-256
+before copying the DLL next to packet-proxy.exe; the archive license is added
+to THIRD_PARTY_NOTICES.txt when present.
 The desktop shell is built with Wails v2 and Svelte/TypeScript; the existing Rust CSQTT core and Go packet proxy are packaged as companion binaries.
 Third-party copyright and license texts are provided in licenses/.
 

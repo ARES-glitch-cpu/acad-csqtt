@@ -61,6 +61,7 @@ type Manager struct {
 	profile             Profile
 	port                int
 	upstreamPort        int
+	upstreamPorts       []int
 	configIP, configDNS string
 	ready               bool
 	internetChecking    bool
@@ -232,11 +233,15 @@ func (m *Manager) startMTS(p Profile) error {
 		}
 		listener.Close()
 	}
-	upstreamPort, err := availableLoopbackTCPPort()
+	channelCount, err := parseVP8ChannelCount(p.VP8Channels)
 	if err != nil {
-		return fmt.Errorf("Не удалось выбрать внутренний SOCKS-порт: %w", err)
+		return err
 	}
-	args, env, err := MTSLinkCommand(m.Directory, p, upstreamPort)
+	upstreamPorts, err := availableLoopbackTCPPorts(channelCount)
+	if err != nil {
+		return fmt.Errorf("Не удалось выбрать внутренние SOCKS-порты для VP8Channel: %w", err)
+	}
+	args, env, err := MTSLinkCommandWithPorts(m.Directory, p, upstreamPorts)
 	if err != nil {
 		return err
 	}
@@ -252,7 +257,8 @@ func (m *Manager) startMTS(p Profile) error {
 	}
 	m.session++
 	m.profile = p
-	m.upstreamPort = upstreamPort
+	m.upstreamPort = upstreamPorts[0]
+	m.upstreamPorts = append([]int(nil), upstreamPorts...)
 	m.ready = false
 	m.internetChecking = false
 	m.configIP = ""
@@ -288,7 +294,17 @@ func (m *Manager) helperLocked() {
 		args := []string{
 			filepath.Join(m.Directory, "bin", HelperBinaryName()),
 			"--mode", mode,
-			"--upstream-socks", fmt.Sprintf("127.0.0.1:%d", m.upstreamPort),
+			"--upstream-socks", func() string {
+				ports := m.upstreamPorts
+				if len(ports) == 0 && m.upstreamPort != 0 {
+					ports = []int{m.upstreamPort}
+				}
+				endpoints := make([]string, 0, len(ports))
+				for _, port := range ports {
+					endpoints = append(endpoints, fmt.Sprintf("127.0.0.1:%d", port))
+				}
+				return strings.Join(endpoints, ",")
+			}(),
 			"--socks", "127.0.0.1:" + p.SocksPort,
 			"--http", "127.0.0.1:" + p.HTTPPort,
 			"--max-streams", strconv.Itoa(maxStreams),
@@ -358,6 +374,12 @@ func (m *Manager) consume(session uint64, kind, line string) {
 		m.set("checking", "Соединение с MTS Link установлено. Запускаю локальные прокси…")
 		m.helperLocked()
 		m.log(line)
+		return
+	}
+	if kind == "mtslink" && strings.HasPrefix(line, "MTS_CHANNELS_READY ") {
+		m.set("checking", "Все VP8Channel восстановлены. Проверяю доступ в интернет…")
+		m.log(line)
+		go m.CheckInternet()
 		return
 	}
 	if kind == "mtslink" && strings.HasPrefix(line, "MTS_RECONNECTING") {

@@ -25,6 +25,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Packet proxy tests failed' }
 & go -C packet-proxy build -trimpath -ldflags '-s -w' -o ../bin/packet-proxy.exe .
 if ($LASTEXITCODE -ne 0) { throw 'Packet proxy build failed' }
 
+& go run scripts/package.go wintun
+if ($LASTEXITCODE -ne 0) { throw 'Official Wintun download or SHA-256 verification failed' }
+
 Copy-Item -LiteralPath assets/icons/CS_logo.png -Destination build/appicon.png -Force
 Copy-Item -LiteralPath assets/icons/CSQTT.ico -Destination build/windows/icon.ico -Force
 
@@ -59,7 +62,7 @@ if (Test-Path -LiteralPath $packageDir) {
 }
 New-Item -ItemType Directory -Force "$packageDir/bin","$packageDir/_internal" | Out-Null
 Copy-Item -LiteralPath build/bin/CSQTT-MTS.exe -Destination $packageDir -Force
-foreach ($file in @('mtslink-client.exe','packet-proxy.exe')) {
+foreach ($file in @('mtslink-client.exe','packet-proxy.exe','wintun.dll')) {
  Copy-Item -LiteralPath "bin/$file" -Destination "$packageDir/bin" -Force
 }
 Copy-Item -LiteralPath "$env:SystemRoot/System32/vcruntime140.dll" -Destination "$packageDir/bin/VCRUNTIME140.dll" -Force

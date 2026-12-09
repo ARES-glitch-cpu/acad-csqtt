@@ -144,7 +144,7 @@
    </section>
    <div class="connection-grid">
     <section class="card connection-card" class:online class:connecting>
-     <div class="card-heading"><span>МТС Линк</span><span class="tiny">VP8Channel · olcRTC</span></div>
+     <div class="card-heading"><span>МТС Линк</span><span class="tiny">VP8Channel × {profile.vp8_channels} · olcRTC</span></div>
      <div class="power-area">
       <button class="power-button" class:online class:connecting class:stopping disabled={loading||action||stopping} on:click={toggle} aria-label={stopping?'Отключение':running?'Отключить':'Подключить'}>
        <span class="power-ring"></span><span class="power-face"><Icon name="power" size={49}/><strong>{stopping?'Отключение…':running?'Отключить':'Подключить'}</strong></span>
@@ -162,7 +162,7 @@
       </div>
      </div>
      <div class="corporate-row">
-      <div><strong>Транспорт</strong><span>VP8Channel · ICE {profile.ice_mode.toUpperCase()} · UDP relay {profile.udp_relay==='1'?'включён':'выключен'}</span></div>
+      <div><strong>Транспорт</strong><span>VP8Channel × {profile.vp8_channels} · ICE {profile.ice_mode.toUpperCase()} · UDP relay {profile.udp_relay==='1'?'включён':'выключен'}</span></div>
       <span class="tiny">MTS Link</span>
      </div>
     </section>
@@ -171,7 +171,7 @@
      <p class="muted">Локальные прокси для приложений Windows</p>
      <dl>
       <div><dt>Внешний IP</dt><dd class:online>{state.ip||'—'}</dd></div>
-      <div><dt>Транспорт</dt><dd>VP8Channel</dd></div>
+      <div><dt>Транспорт</dt><dd>VP8Channel × {profile.vp8_channels}</dd></div>
       <div><dt>ICE</dt><dd>{profile.ice_mode.toUpperCase()}</dd></div>
       <div><dt>Шифрование</dt><dd>olcRTC · OLC2</dd></div>
      </dl>
@@ -197,7 +197,8 @@
      <Fields disabled={running} bind:profile changed={dirty} fields={[
       {key:'fps',label:'FPS (1–120)'},
       {key:'batch_size',label:'Размер batch (1–4096)'},
-      {key:'max_streams',label:'Максимум одновременных потоков (1–2048)',hint:'Число одновременных TCP-соединений. Для нестабильного канала начните с 32: новые запросы ждут свободный слот вместо немедленного отказа.'},
+      {key:'vp8_channels',label:'Независимые VP8Channel (1–4)',options:['1','2','3','4'],hint:'Каждый канал — отдельная сессия MTS Link, WebRTC PeerConnection и KCP. Для первого теста выберите 2.'},
+      {key:'max_streams',label:'Максимум одновременных потоков (1–2048)',hint:'Общий лимит TCP-соединений на все VP8Channel. Для первого теста оставьте 32.'},
       {key:'ice_mode',label:'ICE-режим',options:['tcp','udp','both']}
      ]}/>
     </section>

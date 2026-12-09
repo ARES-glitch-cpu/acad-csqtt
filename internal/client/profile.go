@@ -45,6 +45,7 @@ type Profile struct {
 	SystemProxy   string `json:"system_proxy"`
 	Tun           string `json:"tun"`
 	MaxStreams    string `json:"max_streams"`
+	VP8Channels   string `json:"vp8_channels"`
 }
 
 func DefaultProfile() Profile {
@@ -54,7 +55,7 @@ func DefaultProfile() Profile {
 		Role: "client", Proxy: "", ProxyScheme: "http",
 		SocksPort: "1080", HTTPPort: "8080", Workers: "6",
 		Obfs: "unified", SRTP: "auto", Generation: "0",
-		InternetMode: "direct", SystemProxy: "0", Tun: "0", MaxStreams: "32",
+		InternetMode: "direct", SystemProxy: "0", Tun: "0", MaxStreams: "32", VP8Channels: "1",
 	}
 }
 
@@ -122,6 +123,9 @@ func (p Profile) ValidateMTS() error {
 		maxStreams = 32
 	} else if err != nil || maxStreams < 1 || maxStreams > 2048 {
 		return errors.New("Максимум одновременных потоков должен быть от 1 до 2048.")
+	}
+	if _, err := parseVP8ChannelCount(p.VP8Channels); err != nil {
+		return err
 	}
 	if p.SystemProxy != "0" && p.SystemProxy != "1" {
 		return errors.New("Неверное значение системного прокси.")

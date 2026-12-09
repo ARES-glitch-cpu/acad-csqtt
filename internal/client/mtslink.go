@@ -83,6 +83,25 @@ func (p MTSLinkProfile) WithICE(mode string) (string, error) {
 // MTSLinkCommand starts the native olcRTC client. All credentials are passed
 // via the private child-process environment, never command-line arguments.
 func MTSLinkCommand(directory string, p Profile, socksPort int) ([]string, []string, error) {
+	return MTSLinkCommandWithPorts(directory, p, []int{socksPort})
+}
+
+// MTSLinkCommandWithPorts starts one independent VP8Channel Runtime per local SOCKS port.
+func MTSLinkCommandWithPorts(directory string, p Profile, socksPorts []int) ([]string, []string, error) {
+	channelCount, channelErr := parseVP8ChannelCount(p.VP8Channels)
+	if channelErr != nil {
+		return nil, nil, channelErr
+	}
+	if len(socksPorts) != channelCount {
+		return nil, nil, fmt.Errorf("Для %d VP8Channel нужно столько же отдельных SOCKS-портов.", channelCount)
+	}
+	seenPorts := make(map[int]bool, len(socksPorts))
+	for _, port := range socksPorts {
+		if port < 1024 || port > 65535 || seenPorts[port] {
+			return nil, nil, fmt.Errorf("Неверный или повторяющийся внутренний SOCKS-порт.")
+		}
+		seenPorts[port] = true
+	}
 	parsed, err := ParseMTSLinkProfile(p.MTSProfile)
 	if err != nil {
 		return nil, nil, err
@@ -106,9 +125,6 @@ func MTSLinkCommand(directory string, p Profile, socksPort int) ([]string, []str
 	if err != nil || batch < 1 || batch > 4096 {
 		return nil, nil, fmt.Errorf("Batch должен быть в диапазоне от 1 до 4096.")
 	}
-	if socksPort < 1024 || socksPort > 65535 {
-		return nil, nil, fmt.Errorf("Неверный внутренний SOCKS-порт.")
-	}
 	exe := "mtslink-client"
 	if runtime.GOOS == "windows" {
 		exe += ".exe"
@@ -120,7 +136,7 @@ func MTSLinkCommand(directory string, p Profile, socksPort int) ([]string, []str
 		switch key {
 		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
 			"OLCRTC_ROOM", "OLCRTC_KEY", "OLCRTC_DNS", "OLCRTC_FPS",
-			"OLCRTC_BATCH_SIZE", "OLCRTC_UDP", "OLCRTC_SOCKS_PORT",
+			"OLCRTC_BATCH_SIZE", "OLCRTC_UDP", "OLCRTC_SOCKS_PORT", "OLCRTC_SOCKS_PORTS", "OLCRTC_CHANNELS",
 			"OLCRTC_PROXY_USER", "OLCRTC_PROXY_PASSWORD":
 			continue
 		}
@@ -130,6 +146,10 @@ func MTSLinkCommand(directory string, p Profile, socksPort int) ([]string, []str
 	if p.UDPRelay != "1" {
 		udp = "0"
 	}
+	portStrings := make([]string, 0, len(socksPorts))
+	for _, port := range socksPorts {
+		portStrings = append(portStrings, strconv.Itoa(port))
+	}
 	env = append(env,
 		"OLCRTC_ROOM="+room,
 		"OLCRTC_KEY="+parsed.Key,
@@ -137,7 +157,9 @@ func MTSLinkCommand(directory string, p Profile, socksPort int) ([]string, []str
 		"OLCRTC_FPS="+strconv.Itoa(fps),
 		"OLCRTC_BATCH_SIZE="+strconv.Itoa(batch),
 		"OLCRTC_UDP="+udp,
-		"OLCRTC_SOCKS_PORT="+strconv.Itoa(socksPort),
+		"OLCRTC_CHANNELS="+strconv.Itoa(channelCount),
+		"OLCRTC_SOCKS_PORT="+strconv.Itoa(socksPorts[0]),
+		"OLCRTC_SOCKS_PORTS="+strings.Join(portStrings, ","),
 	)
 	if p.InternetMode == "proxy" {
 		host, port, addressErr := Address(p.Proxy)
@@ -159,11 +181,45 @@ func MTSLinkCommand(directory string, p Profile, socksPort int) ([]string, []str
 	return args, env, nil
 }
 
+func parseVP8ChannelCount(raw string) (int, error) {
+	if strings.TrimSpace(raw) == "" {
+		return 1, nil
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || count < 1 || count > 4 {
+		return 0, fmt.Errorf("Количество независимых VP8Channel должно быть от 1 до 4.")
+	}
+	return count, nil
+}
+
 func availableLoopbackTCPPort() (int, error) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	ports, err := availableLoopbackTCPPorts(1)
 	if err != nil {
 		return 0, err
 	}
-	defer listener.Close()
-	return listener.Addr().(*net.TCPAddr).Port, nil
+	return ports[0], nil
+}
+
+// availableLoopbackTCPPorts reserves distinct ephemeral loopback ports together,
+// then releases them immediately before the child Runtime instances bind.
+func availableLoopbackTCPPorts(count int) ([]int, error) {
+	if count < 1 || count > 4 {
+		return nil, fmt.Errorf("Количество внутренних SOCKS-портов должно быть от 1 до 4.")
+	}
+	listeners := make([]net.Listener, 0, count)
+	defer func() {
+		for _, listener := range listeners {
+			_ = listener.Close()
+		}
+	}()
+	ports := make([]int, 0, count)
+	for i := 0; i < count; i++ {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		listeners = append(listeners, listener)
+		ports = append(ports, listener.Addr().(*net.TCPAddr).Port)
+	}
+	return ports, nil
 }

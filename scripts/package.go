@@ -86,7 +86,7 @@ func notices(destination string) {
 			}
 		}
 	}
-	for _, f := range []string{"LICENSE", "NOTICE.md", "assets/fonts/OFL.txt"} {
+	for _, f := range []string{"LICENSE", "NOTICE.md", "assets/fonts/OFL.txt", "build/wintun-license.txt"} {
 		if _, err := os.Stat(f); err == nil {
 			include(f, f)
 		}
@@ -160,7 +160,7 @@ func archive(directory, name string) {
 		names[f.Name] = true
 	}
 	r.Close()
-	for _, name := range []string{"CSQTT-MTS.exe", "bin/mtslink-client.exe", "bin/packet-proxy.exe", "bin/VCRUNTIME140.dll", "_internal/THIRD_PARTY_NOTICES.txt"} {
+	for _, name := range []string{"CSQTT-MTS.exe", "bin/mtslink-client.exe", "bin/packet-proxy.exe", "bin/wintun.dll", "bin/VCRUNTIME140.dll", "_internal/THIRD_PARTY_NOTICES.txt"} {
 		if !names[name] {
 			panic("Missing " + name)
 		}

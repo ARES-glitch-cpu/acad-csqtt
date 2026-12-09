@@ -118,11 +118,13 @@ func main() {
 // TUN modes continue their own lifecycle loop. The standalone MTS proxy mode
 // has no such outer loop, so it must wait here until STOP or parent exit.
 func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSocks, socks, web string, maxStreams int, controller *proxyController) error {
-	if err := loopback(upstreamSocks); err != nil {
+	upstreams, err := parseMTSUpstreams(upstreamSocks)
+	if err != nil {
 		return err
 	}
-	baseDial := withStreamLimit(socks5Dialer(upstreamSocks), maxStreams)
-	err := runProxies(
+	pool := &mtsUpstreamPool{endpoints: upstreams}
+	baseDial := withStreamLimit(pool.dial, maxStreams)
+	err = runProxies(
 		ctx,
 		cancel,
 		socks,
@@ -130,9 +132,7 @@ func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSoc
 		baseDial,
 		controller,
 		"MTS_PROXY_READY",
-		func(ctx context.Context) (net.Conn, *net.UDPConn, error) {
-			return socks5UDPAssociate(ctx, upstreamSocks)
-		},
+		pool.udpAssociate,
 	)
 	if err != nil {
 		return err
@@ -140,6 +140,75 @@ func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSoc
 	go reportMTSStats(ctx)
 	<-ctx.Done()
 	return nil
+}
+
+func parseMTSUpstreams(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, errors.New("MTS Link: no upstream VP8Channel SOCKS endpoints were supplied")
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) < 1 || len(parts) > 4 {
+		return nil, errors.New("MTS Link: upstream VP8Channel count must be between 1 and 4")
+	}
+	endpoints := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
+	for _, part := range parts {
+		endpoint := strings.TrimSpace(part)
+		if err := loopback(endpoint); err != nil {
+			return nil, err
+		}
+		if seen[endpoint] {
+			return nil, fmt.Errorf("MTS Link: duplicate upstream SOCKS endpoint %s", endpoint)
+		}
+		seen[endpoint] = true
+		endpoints = append(endpoints, endpoint)
+	}
+	return endpoints, nil
+}
+
+type mtsUpstreamPool struct {
+	endpoints []string
+	next      atomic.Uint64
+}
+
+func (p *mtsUpstreamPool) nextEndpoint() string {
+	index := (p.next.Add(1) - 1) % uint64(len(p.endpoints))
+	return p.endpoints[index]
+}
+
+// dial distributes each new TCP tunnel over independent VP8Channel runtimes.
+// If one local runtime is temporarily unavailable, it tries the remaining ones.
+func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	var lastErr error
+	for range p.endpoints {
+		endpoint := p.nextEndpoint()
+		conn, err := socks5Dialer(endpoint)(ctx, network, address)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no upstream SOCKS endpoints")
+	}
+	return nil, fmt.Errorf("all MTS Link VP8Channel endpoints failed: %w", lastErr)
+}
+
+// Each UDP association remains pinned to one VP8Channel for its lifetime.
+func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, *net.UDPConn, error) {
+	var lastErr error
+	for range p.endpoints {
+		endpoint := p.nextEndpoint()
+		control, udp, err := socks5UDPAssociate(ctx, endpoint)
+		if err == nil {
+			return control, udp, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no upstream SOCKS endpoints")
+	}
+	return nil, nil, fmt.Errorf("all MTS Link VP8Channel UDP endpoints failed: %w", lastErr)
 }
 
 // reportMTSStats sends live counters to the desktop window once per second.
@@ -157,8 +226,7 @@ func reportMTSStats(ctx context.Context) {
 	}
 }
 
-// withStreamLimit caps simultaneous TCP tunnels without confusing them with
-// VP8Channel FPS or batch size.
+// withStreamLimit caps simultaneous TCP tunnels across the VP8Channel pool.
 func withStreamLimit(base dialer, maximum int) dialer {
 	if maximum < 1 {
 		maximum = 32
@@ -166,8 +234,8 @@ func withStreamLimit(base dialer, maximum int) dialer {
 	slots := make(chan struct{}, maximum)
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		// Queue excess browser connections instead of rejecting them.
-		// A single VP8Channel has a finite congestion window; smoothing bursts
-		// avoids opening hundreds of SOCKS tunnels at once.
+		// Each VP8Channel has a finite congestion window; the global queue
+		// smooths bursts before they are distributed across the available peers.
 		select {
 		case slots <- struct{}{}:
 		case <-ctx.Done():

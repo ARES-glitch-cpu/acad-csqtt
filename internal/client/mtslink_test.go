@@ -141,6 +141,40 @@ func TestMTSProfileValidationAndTUNRequirements(t *testing.T) {
 	}
 }
 
+func TestMTSVP8ChannelCountValidation(t *testing.T) {
+	p := DefaultProfile()
+	p.MTSProfile = testMTSURI
+	for _, count := range []string{"1", "2", "3", "4"} {
+		p.VP8Channels = count
+		if err := p.ValidateMTS(); err != nil {
+			t.Fatalf("channel count %s rejected: %v", count, err)
+		}
+	}
+	for _, count := range []string{"0", "5", "-1", "many"} {
+		p.VP8Channels = count
+		if err := p.ValidateMTS(); err == nil {
+			t.Fatalf("invalid channel count %q accepted", count)
+		}
+	}
+}
+
+func TestMTSLinkCommandWithMultiplePorts(t *testing.T) {
+	p := DefaultProfile()
+	p.MTSProfile = testMTSURI
+	p.VP8Channels = "2"
+	_, env, err := MTSLinkCommandWithPorts(t.TempDir(), p, []int{10888, 10889})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(env, "\n")
+	if !strings.Contains(joined, "OLCRTC_CHANNELS=2") || !strings.Contains(joined, "OLCRTC_SOCKS_PORTS=10888,10889") {
+		t.Fatalf("multi-channel endpoint configuration missing: %s", joined)
+	}
+	if _, _, err := MTSLinkCommandWithPorts(t.TempDir(), p, []int{10888}); err == nil {
+		t.Fatal("one local SOCKS port must not be accepted for two channels")
+	}
+}
+
 func TestMTSMaximumStreamsValidation(t *testing.T) {
 	p := DefaultProfile()
 	p.MTSProfile = testMTSURI

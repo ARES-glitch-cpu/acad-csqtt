@@ -40,7 +40,11 @@ func runMTSProxyTUNMode(
 	if err := recoverMtsTunStateOnlyIfOrphaned(); err != nil {
 		return fmt.Errorf("не удалось очистить предыдущую TUN-сессию MTS: %w", err)
 	}
-	for _, endpoint := range []string{upstreamSocks, socks, web} {
+	upstreams, err := parseMTSUpstreams(upstreamSocks)
+	if err != nil {
+		return err
+	}
+	for _, endpoint := range append(upstreams, socks, web) {
 		if err := loopback(endpoint); err != nil {
 			return err
 		}
@@ -56,12 +60,16 @@ func runMTSProxyTUNMode(
 	if maxStreams < 1 || maxStreams > 2048 {
 		return errors.New("лимит одновременных потоков должен быть от 1 до 2048")
 	}
+	if err := requireWintunDLL(); err != nil {
+		return err
+	}
+	pool := &mtsUpstreamPool{endpoints: upstreams}
 
 	// TUN and the Windows system-proxy registry setting are mutually exclusive.
 	if err := controller.setEnabled(false); err != nil {
 		return fmt.Errorf("не удалось отключить системный прокси перед TUN: %w", err)
 	}
-	baseDial := withStreamLimit(socks5Dialer(upstreamSocks), maxStreams)
+	baseDial := withStreamLimit(pool.dial, maxStreams)
 	err = runProxies(
 		ctx,
 		cancel,
@@ -70,9 +78,7 @@ func runMTSProxyTUNMode(
 		baseDial,
 		controller,
 		"MTS_PROXY_LISTENING",
-		func(ctx context.Context) (net.Conn, *net.UDPConn, error) {
-			return socks5UDPAssociate(ctx, upstreamSocks)
-		},
+		pool.udpAssociate,
 	)
 	if err != nil {
 		return err
@@ -207,6 +213,19 @@ func runMTSProxyTUNMode(
 	engine.Stop()
 	engineStarted = false
 	fmt.Println("MTS_TUN_STOPPED")
+	return nil
+}
+
+func requireWintunDLL() error {
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("не удалось определить путь packet-proxy.exe для проверки Wintun: %w", err)
+	}
+	path := filepath.Join(filepath.Dir(executable), "wintun.dll")
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return fmt.Errorf("не найдена официальная Wintun DLL рядом с packet-proxy.exe: %s. Распакуйте полный архив CSQTT-MTS или положите официальный AMD64 wintun.dll в эту папку", path)
+	}
 	return nil
 }
 
