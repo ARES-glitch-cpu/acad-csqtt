@@ -102,6 +102,9 @@ func TestMTSLinkCommandAddsAuthenticatedHTTPProxy(t *testing.T) {
 	_, env, err := MTSLinkCommand(t.TempDir(), p, 10888)
 	if err != nil { t.Fatal(err) }
 	joined := strings.Join(env, "\\n")
+	if !strings.Contains(joined, "OLCRTC_PROXY_USER=test user") || !strings.Contains(joined, "OLCRTC_PROXY_PASSWORD=p@ss:word") {
+		t.Fatal("proxy credentials were not passed to the child for log redaction")
+	}
 	if !strings.Contains(joined, "HTTP_PROXY=http://test+user:p%40ss%3Aword@192.0.2.10:8080") ||
 		!strings.Contains(joined, "HTTPS_PROXY=http://test+user:p%40ss%3Aword@192.0.2.10:8080") {
 		t.Fatalf("authenticated HTTP proxy was not encoded in child environment: %s", joined)
