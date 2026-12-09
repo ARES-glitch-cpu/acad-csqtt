@@ -54,7 +54,7 @@ func DefaultProfile() Profile {
 		Role: "client", Proxy: "", ProxyScheme: "http",
 		SocksPort: "1080", HTTPPort: "8080", Workers: "6",
 		Obfs: "unified", SRTP: "auto", Generation: "0",
-		InternetMode: "direct", SystemProxy: "0", Tun: "0", MaxStreams: "128",
+		InternetMode: "direct", SystemProxy: "0", Tun: "0", MaxStreams: "32",
 	}
 }
 
@@ -119,7 +119,7 @@ func (p Profile) ValidateMTS() error {
 	}
 	maxStreams, err := strconv.Atoi(p.MaxStreams)
 	if p.MaxStreams == "" {
-		maxStreams = 128
+		maxStreams = 32
 	} else if err != nil || maxStreams < 1 || maxStreams > 2048 {
 		return errors.New("Максимум одновременных потоков должен быть от 1 до 2048.")
 	}
