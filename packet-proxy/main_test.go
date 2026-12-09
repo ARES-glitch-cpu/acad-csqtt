@@ -348,7 +348,7 @@ func TestMTSProxyModeStaysAliveUntilStopped(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- runMTSProxyMode(ctx, cancel, upstream.Addr().String(), socksAddress, httpAddress, controller)
+		done <- runMTSProxyMode(ctx, cancel, upstream.Addr().String(), socksAddress, httpAddress, 128, controller)
 	}()
 
 	waitForLoopbackListener(t, socksAddress)
