@@ -86,22 +86,10 @@ func notices(destination string) {
 			}
 		}
 	}
-	for _, f := range []string{"LICENSE", "NOTICE.md", "assets/fonts/OFL.txt", "build/wintun-license.txt"} {
+	for _, f := range []string{"LICENSE", "NOTICE.md", "assets/fonts/OFL.txt"} {
 		if _, err := os.Stat(f); err == nil {
 			include(f, f)
 		}
-	}
-	for _, d := range []string{"core", "core/rust-client/vendor/primp", "core/rust-client/vendor/netstack-smoltcp"} {
-		scan(d, d)
-	}
-	cargo := os.Getenv("CARGO_HOME")
-	if cargo == "" {
-		home, _ := os.UserHomeDir()
-		cargo = filepath.Join(home, ".cargo")
-	}
-	crates, _ := filepath.Glob(filepath.Join(cargo, "registry/src/*/*"))
-	for _, d := range crates {
-		scan(d, "Rust/"+filepath.Base(d))
 	}
 	for _, d := range []string{root, filepath.Join(root, "packet-proxy")} {
 		cmd := exec.Command("go", "list", "-m", "-json", "all")
@@ -172,7 +160,7 @@ func archive(directory, name string) {
 		names[f.Name] = true
 	}
 	r.Close()
-	for _, name := range []string{"CSQTT.exe", "bin/csqtt-core.exe", "bin/packet-proxy.exe", "bin/wintun.dll", "bin/VCRUNTIME140.dll", "_internal/THIRD_PARTY_NOTICES.txt"} {
+	for _, name := range []string{"CSQTT-MTS.exe", "bin/mtslink-client.exe", "bin/packet-proxy.exe", "bin/VCRUNTIME140.dll", "_internal/THIRD_PARTY_NOTICES.txt"} {
 		if !names[name] {
 			panic("Missing " + name)
 		}
