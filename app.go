@@ -63,7 +63,7 @@ func (a *App) domReady(ctx context.Context) {
 		go func() { time.Sleep(400 * time.Millisecond); a.Quit() }()
 		return
 	}
-	go a.manager.Recover(false)
+	go a.manager.Recover(false, false)
 	go func() {
 		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
