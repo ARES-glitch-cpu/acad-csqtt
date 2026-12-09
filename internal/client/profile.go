@@ -15,6 +15,13 @@ import (
 
 // String fields keep existing portable profiles compatible without conversion.
 type Profile struct {
+	Provider       string `json:"provider"`
+	MTSProfile     string `json:"mts_profile"`
+	Transport      string `json:"transport"`
+	FPS            string `json:"fps"`
+	BatchSize      string `json:"batch_size"`
+	ICEMode        string `json:"ice_mode"`
+	UDPRelay       string `json:"udp_relay"`
 	Role           string `json:"role"`
 	ShareLink      string `json:"share_link"`
 	ClientPassword string `json:"client_password"`
@@ -39,7 +46,14 @@ type Profile struct {
 }
 
 func DefaultProfile() Profile {
-	return Profile{Role: "admin", Proxy: "10.0.0.1:3128", SocksPort: "1080", HTTPPort: "8080", Workers: "6", Obfs: "unified", SRTP: "auto", Generation: "0", InternetMode: "proxy", SystemProxy: "0", Tun: "0"}
+	return Profile{
+		Provider: "mtslink", MTSProfile: "", Transport: "vp8channel",
+		FPS: "30", BatchSize: "64", ICEMode: "tcp", UDPRelay: "1",
+		Role: "client", Proxy: "10.0.0.1:3128",
+		SocksPort: "1080", HTTPPort: "8080", Workers: "6",
+		Obfs: "unified", SRTP: "auto", Generation: "0",
+		InternetMode: "direct", SystemProxy: "0", Tun: "0",
+	}
 }
 
 var separators = regexp.MustCompile(`[\s,;]+`)
@@ -76,7 +90,71 @@ func Address(value string) (string, int, error) {
 	}
 	return host, number, nil
 }
+
+func (p Profile) ValidateMTS() error {
+	if _, err := ParseMTSLinkProfile(p.MTSProfile); err != nil {
+		return err
+	}
+	if p.Transport != "" && p.Transport != "vp8channel" {
+		return errors.New("Для MTS Link поддерживается только транспорт VP8Channel.")
+	}
+	fps, err := strconv.Atoi(p.FPS)
+	if err != nil || fps < 1 || fps > 120 {
+		return errors.New("FPS должен быть в диапазоне от 1 до 120.")
+	}
+	batch, err := strconv.Atoi(p.BatchSize)
+	if err != nil || batch < 1 || batch > 4096 {
+		return errors.New("Batch должен быть в диапазоне от 1 до 4096.")
+	}
+	if p.ICEMode != "tcp" && p.ICEMode != "udp" && p.ICEMode != "both" {
+		return errors.New("Выберите ICE: TCP, UDP или TCP + UDP.")
+	}
+	if p.UDPRelay != "0" && p.UDPRelay != "1" {
+		return errors.New("Неверное значение UDP relay.")
+	}
+	if p.Tun == "1" {
+		return errors.New("Системный TUN для MTS Link пока отключён. Используйте локальные SOCKS5/HTTP или системный прокси.")
+	}
+	if p.Tun != "" && p.Tun != "0" {
+		return errors.New("Неверный режим туннеля.")
+	}
+	if p.SystemProxy != "0" && p.SystemProxy != "1" {
+		return errors.New("Неверное значение системного прокси.")
+	}
+	ports := []string{p.SocksPort, p.HTTPPort}
+	parsed := make([]int, 0, len(ports))
+	for _, raw := range ports {
+		port, parseErr := strconv.Atoi(raw)
+		if parseErr != nil || port < 1024 || port > 65535 {
+			return errors.New("Локальные порты SOCKS5 и HTTP должны быть от 1024 до 65535.")
+		}
+		parsed = append(parsed, port)
+	}
+	if parsed[0] == parsed[1] {
+		return errors.New("Локальные порты SOCKS5 и HTTP должны различаться.")
+	}
+	seen := map[string]bool{}
+	for _, raw := range strings.Split(p.DNS, ",") {
+		dns := strings.TrimSpace(raw)
+		if dns == "" {
+			continue
+		}
+		ip := net.ParseIP(dns)
+		if ip == nil || ip.To4() == nil || seen[dns] {
+			return errors.New("DNS: укажите уникальные IPv4-адреса через запятую.")
+		}
+		seen[dns] = true
+	}
+	return nil
+}
+
 func (p Profile) Validate() ([]string, error) {
+	if p.Provider == "mtslink" {
+		return nil, p.ValidateMTS()
+	}
+	if p.Provider != "" && p.Provider != "csqtt" {
+		return nil, errors.New("Неизвестный тип подключения.")
+	}
 	if p.Role != "" && p.Role != "admin" && p.Role != "client" {
 		return nil, errors.New("Выберите роль администратора или клиента.")
 	}
