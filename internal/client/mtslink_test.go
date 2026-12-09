@@ -111,7 +111,7 @@ func TestMTSLinkCommandAddsAuthenticatedHTTPProxy(t *testing.T) {
 	}
 }
  
-func TestMTSProfileValidationAndTUNSafety(t *testing.T) {
+func TestMTSProfileValidationAndTUNRequirements(t *testing.T) {
 	p := DefaultProfile()
 	p.MTSProfile = testMTSURI
 	if err := p.ValidateMTS(); err != nil {
@@ -119,12 +119,47 @@ func TestMTSProfileValidationAndTUNSafety(t *testing.T) {
 	}
 	p.Tun = "1"
 	if err := p.ValidateMTS(); err == nil {
-		t.Fatal("MTS Link TUN must remain unavailable until ICE endpoint bypass is implemented")
+		t.Fatal("TUN without a corporate HTTP proxy and TCP ICE must be rejected")
+	}
+	p.InternetMode = "proxy"
+	p.Proxy = "192.0.2.10:3128"
+	p.ProxyScheme = "http"
+	p.ICEMode = "tcp"
+	p.UDPRelay = "1"
+	if runtime.GOOS == "windows" {
+		if err := p.ValidateMTS(); err != nil {
+			t.Fatalf("Windows MTS TUN profile should validate: %v", err)
+		}
+	} else if err := p.ValidateMTS(); err == nil {
+		t.Fatal("MTS TUN must be rejected outside Windows")
 	}
 	p.Tun = "0"
 	p.FPS = "121"
 	if err := p.ValidateMTS(); err == nil {
 		t.Fatal("FPS outside range accepted")
+	}
+}
+
+func TestMTSMaximumStreamsValidation(t *testing.T) {
+	p := DefaultProfile()
+	p.MTSProfile = testMTSURI
+	p.MaxStreams = "2048"
+	if err := p.ValidateMTS(); err != nil {
+		t.Fatal(err)
+	}
+	p.MaxStreams = "2049"
+	if err := p.ValidateMTS(); err == nil {
+		t.Fatal("stream limit outside range accepted")
+	}
+}
+
+func TestMTSHelperStatsUpdateMainWindowState(t *testing.T) {
+	m := NewManager(t.TempDir(), "1.4.1")
+	m.session = 42
+	m.consume(42, "helper", "MTS_STATS active=7 upload=1048576 download=2097152")
+	state := m.Snapshot()
+	if state.Active != 7 || state.Upload != 1048576 || state.Download != 2097152 {
+		t.Fatalf("unexpected MTS stats snapshot: active=%d upload=%d download=%d", state.Active, state.Upload, state.Download)
 	}
 }
 
