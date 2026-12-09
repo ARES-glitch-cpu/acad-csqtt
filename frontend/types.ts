@@ -1,4 +1,11 @@
 export interface Profile {
+  provider: string;
+  mts_profile: string;
+  transport: string;
+  fps: string;
+  batch_size: string;
+  ice_mode: string;
+  udp_relay: string;
   role: string;
   share_link: string;
   client_password: string;
@@ -29,8 +36,10 @@ export interface State {
 }
 export interface Initial { profile: Profile; state: State; version: string; error: string }
 export const defaults: Profile = {
-  role: 'admin', share_link: '', client_password: '', dns: '',
-  server: '', password: '', hashes: '', proxy: '10.0.0.1:3128', proxy_user: '', proxy_password: '',
+  provider: 'mtslink', mts_profile: '', transport: 'vp8channel', fps: '30',
+  batch_size: '64', ice_mode: 'tcp', udp_relay: '1',
+  role: 'client', share_link: '', client_password: '', dns: '',
+  server: '', password: '', hashes: '', proxy: '', proxy_user: '', proxy_password: '',
   socks_port: '1080', http_port: '8080', workers: '6', turn: '', obfs: 'unified', srtp: 'auto',
-  generation: '0', salt: '', internet_mode: 'proxy', system_proxy: '0', tun: '0'
+  generation: '0', salt: '', internet_mode: 'direct', system_proxy: '0', tun: '0'
 };
