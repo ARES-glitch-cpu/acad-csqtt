@@ -470,6 +470,7 @@ func (m *Manager) Stop() {
 	m.session++
 	core, helper := m.core, m.helper
 	tun := m.profile.Tun == "1"
+	csqttTun := m.profile.Provider != "mtslink" && tun
 	mtsTun := m.profile.Provider == "mtslink" && tun
 	m.core = nil
 	m.helper = nil
@@ -499,7 +500,7 @@ func (m *Manager) Stop() {
 				<-p.done
 			}
 		}
-		m.Recover(tun, mtsTun)
+		m.Recover(csqttTun, mtsTun)
 		m.mu.Lock()
 		m.state.Active = 0
 		m.state.Ready = false
@@ -518,14 +519,13 @@ func (m *Manager) Close() {
 		<-done
 	}
 }
-func (m *Manager) Recover(tun, mtsTun bool) {
+func (m *Manager) Recover(csqttTun, mtsTun bool) {
 	flags := []string{"--recover-proxy"}
-	if tun {
-		if mtsTun {
-			flags = append(flags, "--recover-mts-tun")
-		} else {
-			flags = append(flags, "--recover-tun")
-		}
+	if csqttTun {
+		flags = append(flags, "--recover-tun")
+	}
+	if mtsTun {
+		flags = append(flags, "--recover-mts-tun")
 	}
 	for _, flag := range flags {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
