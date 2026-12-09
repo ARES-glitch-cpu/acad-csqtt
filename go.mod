@@ -3,9 +3,12 @@ module csqtt.desktop
 go 1.27.2
 
 require (
+	github.com/openlibrecommunity/olcrtc v0.0.0-20261203214610-353c5eb0ea1f
 	github.com/wailsapp/wails/v2 v2.16.0
 	golang.org/x/sys v0.49.0
 )
+
+replace github.com/openlibrecommunity/olcrtc => github.com/ghostlane-project/olcrtc v0.0.0-20261203214610-353c5eb0ea1f
 
 require (
 	git.sr.ht/~jackmordaunt/go-toast/v2 v2.0.3 // indirect
