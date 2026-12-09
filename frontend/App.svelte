@@ -197,7 +197,7 @@
      <Fields disabled={running} bind:profile changed={dirty} fields={[
       {key:'fps',label:'FPS (1–120)'},
       {key:'batch_size',label:'Размер batch (1–4096)'},
-      {key:'max_streams',label:'Максимум одновременных потоков (1–2048)',hint:'Ограничивает число одновременных TCP-соединений через локальный прокси.'},
+      {key:'max_streams',label:'Максимум одновременных потоков (1–2048)',hint:'Число одновременных TCP-соединений. Для нестабильного канала начните с 32: новые запросы ждут свободный слот вместо немедленного отказа.'},
       {key:'ice_mode',label:'ICE-режим',options:['tcp','udp','both']}
      ]}/>
     </section>
