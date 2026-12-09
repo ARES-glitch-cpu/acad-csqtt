@@ -195,6 +195,17 @@
      ]}/>
     </section>
     <section class="card settings-card">
+     <h2>Внешний HTTP/HTTPS-прокси</h2><p>Прокси для HTTP(S)-соединений клиента MTS Link. Для HTTPS-сайтов используется CONNECT. ICE/UDP через обычный HTTP-прокси не проходит.</p>
+     <Fields disabled={running} bind:profile changed={dirty} fields={[
+      {key:'internet_mode',label:'Использовать внешний прокси',options:['direct','proxy']},
+      {key:'proxy_scheme',label:'Тип прокси',options:['http','https']},
+      {key:'proxy',label:'IP или домен и порт',hint:'Например 192.0.2.10:8080'},
+      {key:'proxy_user',label:'Логин'},
+      {key:'proxy_password',label:'Пароль',secret:true}
+     ]}/>
+     <p class="feedback">Режим direct — подключение без внешнего прокси. Учётные данные сохраняются в локальном profile.json.</p>
+    </section>
+    <section class="card settings-card">
      <h2>Локальные прокси</h2><p>Эти адреса слушают только 127.0.0.1.</p>
      <Fields disabled={running} bind:profile changed={dirty} fields={[
       {key:'socks_port',label:'Локальный SOCKS5'},
