@@ -40,6 +40,13 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Resolve Go dependencies
         run: go mod tidy
+      - name: Verify forked olcRTC revision
+        run: |
+          $module = go list -m -json github.com/openlibrecommunity/olcrtc | ConvertFrom-Json
+          Write-Host "olcRTC replacement: $($module.Replace.Path) $($module.Replace.Version)"
+          if ($module.Replace.Path -ne "github.com/ARES-glitch-cpu/olcrtc" -or $module.Replace.Version -ne "v0.0.0-20261209093431-052ae05d2f37") {
+            throw "Build is not using the HTTP CONNECT olcRTC fork revision."
+          }
       - name: Test packet proxy and MTS backend
         run: |
           go test ./internal/...
