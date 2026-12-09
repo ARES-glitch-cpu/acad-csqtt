@@ -9,6 +9,7 @@ require (
 )
 
 replace github.com/openlibrecommunity/olcrtc => github.com/ARES-glitch-cpu/olcrtc v0.0.0-20261209124836-c0be2406cbb4
+replace github.com/pion/ice/v4 => ./build/pion-ice-proxy
 
 require (
 	git.sr.ht/~jackmordaunt/go-toast/v2 v2.0.3 // indirect
