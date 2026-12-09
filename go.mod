@@ -8,7 +8,7 @@ require (
 	golang.org/x/sys v0.49.0
 )
 
-replace github.com/openlibrecommunity/olcrtc => github.com/ARES-glitch-cpu/olcrtc v0.0.0-20261209093431-052ae05d2f37
+replace github.com/openlibrecommunity/olcrtc => github.com/ARES-glitch-cpu/olcrtc v0.0.0-20261209124836-c0be2406cbb4
 
 require (
 	git.sr.ht/~jackmordaunt/go-toast/v2 v2.0.3 // indirect
