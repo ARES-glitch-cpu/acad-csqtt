@@ -336,6 +336,11 @@ func (m *Manager) consume(session uint64, kind, line string) {
 		m.log(line)
 		return
 	}
+	if kind == "mtslink" && strings.HasPrefix(line, "MTS_RECONNECTING") {
+		m.set("recovering", "Комната завершилась или связь потеряна. Повторно подключаюсь…")
+		m.log(line)
+		return
+	}
 	if kind == "mtslink" && strings.HasPrefix(line, "MTS_ERROR ") {
 		m.log(line)
 		return
