@@ -132,7 +132,7 @@ func (p Profile) ValidateMTS() error {
 		if p.ProxyScheme != "http" && p.ProxyScheme != "https" {
 			return errors.New("Тип внешнего прокси должен быть HTTP или HTTPS.")
 		}
-		if strings.ContainsAny(p.ProxyUser+p.ProxyPassword, "\\r\\n") {
+		if strings.ContainsAny(p.ProxyUser+p.ProxyPassword, "\r\n") {
 			return errors.New("Логин и пароль прокси не должны содержать переводы строк.")
 		}
 	}
