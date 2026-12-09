@@ -633,9 +633,11 @@ func proxyHandler(dial dialer) http.Handler {
 			defer cancel()
 			remote, err := dial(ctx, "tcp4", r.Host)
 			if err != nil {
+				log.Printf("HTTP CONNECT %s failed: %v", r.Host, err)
 				http.Error(w, "Tunnel connection failed", 502)
 				return
 			}
+			log.Printf("HTTP CONNECT %s established through upstream SOCKS5", r.Host)
 			hijacker, ok := w.(http.Hijacker)
 			if !ok {
 				remote.Close()
