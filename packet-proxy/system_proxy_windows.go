@@ -85,7 +85,7 @@ func notifyProxy() {
 }
 
 func proxyStatePath() string {
-	return filepath.Join(os.Getenv("LOCALAPPDATA"), "CSQTT", "system-proxy-state.json")
+	return filepath.Join(os.Getenv("LOCALAPPDATA"), "CSQTT-MTS", "system-proxy-state.json")
 }
 
 func recoverProxyState() error {
