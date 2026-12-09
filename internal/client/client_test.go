@@ -18,6 +18,7 @@ func valid() Profile {
 	p := DefaultProfile()
 	p.Provider = "csqtt"
 	p.InternetMode = "proxy"
+	p.Proxy = "192.0.2.10:8080"
 	p.Server = "203.0.113.2:443"
 	p.Password = "test-only-secret"
 	p.Hashes = "https://vk.com/call/join/testhash123456?extra=1"
