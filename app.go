@@ -145,7 +145,7 @@ func (a *App) connect() error {
 	a.mu.Lock()
 	p, remember := a.profile, a.remember
 	a.mu.Unlock()
-	if p.Role == "client" {
+	if p.Provider != "mtslink" && p.Role == "client" {
 		shared, err := client.ParseShareLink(p.ShareLink)
 		if err != nil { return err }
 		p.Server = shared.Server
@@ -241,11 +241,11 @@ func (a *App) shutdown(context.Context) {
 func appDirectory() string {
 	exe, _ := os.Executable()
 	directory := filepath.Dir(exe)
-	if _, e := os.Stat(filepath.Join(directory, "bin", client.CoreBinaryName())); e == nil {
+	if _, e := os.Stat(filepath.Join(directory, "bin", client.MTSBinaryName())); e == nil {
 		return directory
 	}
 	wd, _ := os.Getwd()
-	if _, e := os.Stat(filepath.Join(wd, "VERSION")); e == nil && fileExists(filepath.Join(wd, "bin", client.CoreBinaryName())) {
+	if _, e := os.Stat(filepath.Join(wd, "VERSION")); e == nil && fileExists(filepath.Join(wd, "bin", client.MTSBinaryName())) {
 		return wd
 	}
 	return directory
