@@ -656,6 +656,8 @@ func serveSOCKSUDP(parent context.Context, control net.Conn, requestedHost strin
 	if _, err := control.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, byte(bound.Port >> 8), byte(bound.Port)}); err != nil {
 		return
 	}
+	mtsTraffic.active.Add(1)
+	defer mtsTraffic.active.Add(-1)
 
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -691,10 +693,12 @@ func serveSOCKSUDP(parent context.Context, control net.Conn, requestedHost strin
 			copyAddr.IP = append(net.IP(nil), source.IP...)
 			lastPeer = &copyAddr
 			peerMu.Unlock()
-			if _, writeErr := upstreamRelay.Write(buf[:n]); writeErr != nil {
+			if written, writeErr := upstreamRelay.Write(buf[:n]); writeErr != nil {
 				log.Printf("MTS Link UDP relay send failed: %v", writeErr)
 				cancel()
 				return
+			} else if written > 0 {
+				mtsTraffic.upload.Add(uint64(written))
 			}
 		}
 	}()
@@ -710,9 +714,11 @@ func serveSOCKSUDP(parent context.Context, control net.Conn, requestedHost strin
 			peer := lastPeer
 			peerMu.RUnlock()
 			if peer != nil {
-				if _, writeErr := localRelay.WriteToUDP(buf[:n], peer); writeErr != nil {
+				if written, writeErr := localRelay.WriteToUDP(buf[:n], peer); writeErr != nil {
 					cancel()
 					return
+				} else if written > 0 {
+					mtsTraffic.download.Add(uint64(written))
 				}
 			}
 		}
