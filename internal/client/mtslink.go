@@ -135,6 +135,18 @@ func MTSLinkCommand(directory string, p Profile, socksPort int) ([]string, []str
 		"OLCRTC_UDP="+udp,
 		"OLCRTC_SOCKS_PORT="+strconv.Itoa(socksPort),
 	)
+	if p.InternetMode == "proxy" {
+		host, port, addressErr := Address(p.Proxy)
+		if addressErr != nil {
+			return nil, nil, fmt.Errorf("Внешний прокси: %w", addressErr)
+		}
+		proxyURL := &url.URL{Scheme: p.ProxyScheme, Host: net.JoinHostPort(host, strconv.Itoa(port))}
+		if p.ProxyUser != "" || p.ProxyPassword != "" {
+			proxyURL.User = url.UserPassword(p.ProxyUser, p.ProxyPassword)
+		}
+		// Go's HTTP transport reads these variables for HTTP requests and HTTPS CONNECT.
+		env = append(env, "HTTP_PROXY="+proxyURL.String(), "HTTPS_PROXY="+proxyURL.String())
+	}
 	return args, env, nil
 }
 
