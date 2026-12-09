@@ -16,6 +16,8 @@ import (
 
 func valid() Profile {
 	p := DefaultProfile()
+	p.Provider = "csqtt"
+	p.InternetMode = "proxy"
 	p.Server = "203.0.113.2:443"
 	p.Password = "test-only-secret"
 	p.Hashes = "https://vk.com/call/join/testhash123456?extra=1"
@@ -78,7 +80,7 @@ func TestPortableProfileAndCommandCompatibility(t *testing.T) {
 }
 func TestUpdateOpensReleasePageAndRejectsUntrustedAssets(t *testing.T) {
 	tag := "v1.4.2"
-	asset := map[string]string{"name": "CSQTT-" + tag + "-Win10-x64.zip", "state": "uploaded", "browser_download_url": "https://github.com/" + repository + "/releases/download/" + tag + "/CSQTT-" + tag + "-Win10-x64.zip"}
+	asset := map[string]string{"name": "CSQTT-MTS-" + tag + "-Win10-x64.zip", "state": "uploaded", "browser_download_url": "https://github.com/" + repository + "/releases/download/" + tag + "/CSQTT-MTS-" + tag + "-Win10-x64.zip"}
 	data, _ := json.Marshal(map[string]interface{}{"tag_name": tag, "assets": []interface{}{asset}})
 	u, e := ParseUpdate(data, "1.4.1")
 	if e != nil || u == nil || u.URL != "https://github.com/"+repository+"/releases/tag/"+tag {
