@@ -146,7 +146,7 @@
       <h2>{statusTitle}</h2><p aria-live="polite">{state.message}</p>
      </div>
      <div class="mode-row">
-      <label class="check"><input type="checkbox" checked={profile.system_proxy==='1'} disabled={!state.ready} on:change={e=>void mode(e.currentTarget.checked?'1':'0')}/><span>Системный прокси Windows</span></label>
+      <label class="check"><input type="checkbox" checked={profile.system_proxy==='1'} disabled={!state.ready} on:change={e=>void mode(e.currentTarget.checked?'1':'0')}/><span>Системный прокси Windows</span></label><small class="muted">{state.ready?'Перенаправляет HTTP/HTTPS Windows через 127.0.0.1:'+profile.http_port:'Станет доступен после готовности локального прокси.'}</small>
      </div>
      <div class="corporate-row">
       <div><strong>Транспорт</strong><span>VP8Channel · ICE {profile.ice_mode.toUpperCase()} · UDP relay {profile.udp_relay==='1'?'включён':'выключен'}</span></div>
@@ -195,7 +195,7 @@
      ]}/>
     </section>
     <section class="card settings-card">
-     <h2>Внешний HTTP/HTTPS-прокси</h2><p>Прокси для HTTP(S)-соединений клиента MTS Link. Для HTTPS-сайтов используется CONNECT. ICE/UDP через обычный HTTP-прокси не проходит.</p>
+     <h2>Внешний HTTP/HTTPS-прокси</h2><p>HTTP/HTTPS-прокси применяется к API и HTTP-сигнализации MTS Link. Медиасоединение WebRTC к SFU использует ICE напрямую; обычный HTTP-прокси не переносит UDP/ICE.</p>
      <Fields disabled={running} bind:profile changed={dirty} fields={[
       {key:'internet_mode',label:'Использовать внешний прокси',options:['direct','proxy']},
       {key:'proxy_scheme',label:'Тип прокси',options:['http','https']},
