@@ -281,7 +281,7 @@ func (m *Manager) helperLocked() {
 	if p.Provider == "mtslink" {
 		maxStreams, err := strconv.Atoi(p.MaxStreams)
 		if err != nil || maxStreams < 1 || maxStreams > 2048 {
-			maxStreams = 128
+			maxStreams = 32
 		}
 		mode := "mts-proxy"
 		systemProxy := p.SystemProxy == "1"
