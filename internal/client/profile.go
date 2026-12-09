@@ -44,6 +44,7 @@ type Profile struct {
 	InternetMode  string `json:"internet_mode"`
 	SystemProxy   string `json:"system_proxy"`
 	Tun           string `json:"tun"`
+	MaxStreams    string `json:"max_streams"`
 }
 
 func DefaultProfile() Profile {
@@ -53,7 +54,7 @@ func DefaultProfile() Profile {
 		Role: "client", Proxy: "", ProxyScheme: "http",
 		SocksPort: "1080", HTTPPort: "8080", Workers: "6",
 		Obfs: "unified", SRTP: "auto", Generation: "0",
-		InternetMode: "direct", SystemProxy: "0", Tun: "0",
+		InternetMode: "direct", SystemProxy: "0", Tun: "0", MaxStreams: "128",
 	}
 }
 
@@ -113,11 +114,14 @@ func (p Profile) ValidateMTS() error {
 	if p.UDPRelay != "0" && p.UDPRelay != "1" {
 		return errors.New("Неверное значение UDP relay.")
 	}
-	if p.Tun == "1" {
-		return errors.New("Системный TUN для MTS Link пока отключён. Используйте локальные SOCKS5/HTTP или системный прокси.")
-	}
-	if p.Tun != "" && p.Tun != "0" {
+	if p.Tun != "" && p.Tun != "0" && p.Tun != "1" {
 		return errors.New("Неверный режим туннеля.")
+	}
+	maxStreams, err := strconv.Atoi(p.MaxStreams)
+	if p.MaxStreams == "" {
+		maxStreams = 128
+	} else if err != nil || maxStreams < 1 || maxStreams > 2048 {
+		return errors.New("Максимум одновременных потоков должен быть от 1 до 2048.")
 	}
 	if p.SystemProxy != "0" && p.SystemProxy != "1" {
 		return errors.New("Неверное значение системного прокси.")
@@ -127,6 +131,24 @@ func (p Profile) ValidateMTS() error {
 	}
 	if p.InternetMode == "proxy" && p.ICEMode != "tcp" {
 		return errors.New("Для корпоративного HTTP/HTTPS-прокси выберите ICE TCP: UDP через HTTP CONNECT не передаётся.")
+	}
+	if p.Tun == "1" {
+		if runtime.GOOS != "windows" {
+			return errors.New("Встроенный TUN для MTS Link сейчас поддерживается только в Windows.")
+		}
+		if p.InternetMode != "proxy" || p.ICEMode != "tcp" {
+			return errors.New("Для TUN MTS Link требуется корпоративный HTTP/HTTPS-прокси и ICE TCP.")
+		}
+		if p.UDPRelay != "1" {
+			return errors.New("Для DNS в режиме TUN необходимо включить UDP relay.")
+		}
+		if p.SystemProxy == "1" {
+			return errors.New("Системный прокси Windows нельзя включать одновременно с TUN.")
+		}
+		host, _, err := Address(p.Proxy)
+		if err != nil || net.ParseIP(host) == nil || net.ParseIP(host).To4() == nil {
+			return errors.New("Для TUN корпоративный прокси должен быть указан IPv4-адресом:порт.")
+		}
 	}
 	if p.InternetMode == "proxy" {
 		if _, _, err := Address(p.Proxy); err != nil {
