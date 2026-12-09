@@ -53,7 +53,8 @@ jobs:
           if ($module.Version -ne "v4.2.7") {
             throw "Unexpected Pion ICE version: $($module.Version)"
           }
-          $moduleDir = Join-Path (go env GOMODCACHE).Trim() "github.com\pion\ice\v4@$($module.Version)"
+          $goModCache = (go env GOMODCACHE).Trim()
+          $moduleDir = Join-Path $goModCache "github.com\pion\ice\v4@$($module.Version)"
           $patchDir = Join-Path $PWD "build\pion-ice-proxy"
           $activeSource = Join-Path $moduleDir "active_tcp.go"
           $agentSource = Join-Path $moduleDir "agent.go"
