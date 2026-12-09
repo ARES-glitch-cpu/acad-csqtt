@@ -45,7 +45,7 @@ func main() {
 	web := flag.String("http", "127.0.0.1:8080", "HTTP proxy listener")
 	mode := flag.String("mode", "proxy", "proxy, tun, or mts-proxy")
 	upstreamSocks := flag.String("upstream-socks", "", "Loopback SOCKS5 server used by MTS Link proxy mode")
-	maxStreams := flag.Int("max-streams", 128, "Maximum simultaneous MTS Link TCP streams (1-2048)")
+	maxStreams := flag.Int("max-streams", 32, "Maximum simultaneous MTS Link TCP streams (1-2048)")
 	bypass := flag.String("bypass-ip", "", "Physical IPv4 destinations outside TUN")
 	parent := flag.Int("parent-pid", 0, "Parent GUI process")
 	systemProxy := flag.Bool("system-proxy", false, "Set Windows system proxy after readiness")
@@ -161,16 +161,17 @@ func reportMTSStats(ctx context.Context) {
 // VP8Channel FPS or batch size.
 func withStreamLimit(base dialer, maximum int) dialer {
 	if maximum < 1 {
-		maximum = 128
+		maximum = 32
 	}
 	slots := make(chan struct{}, maximum)
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		// Queue excess browser connections instead of rejecting them.
+		// A single VP8Channel has a finite congestion window; smoothing bursts
+		// avoids opening hundreds of SOCKS tunnels at once.
 		select {
 		case slots <- struct{}{}:
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		default:
-			return nil, fmt.Errorf("MTS Link reached the configured limit of %d active streams", maximum)
 		}
 		conn, err := base(ctx, network, address)
 		if err != nil {
