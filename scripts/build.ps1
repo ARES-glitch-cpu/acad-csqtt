@@ -54,7 +54,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Wails build failed' }
 $packageDir = Join-Path $projectRoot 'dist/CSQTT-MTS'
 if (Test-Path -LiteralPath $packageDir) {
  $resolvedPackage = (Resolve-Path -LiteralPath $packageDir).Path
- if (-not $resolvedPackage.StartsWith($projectRoot + '\\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Package must stay inside workspace' }
+ if (-not $resolvedPackage.StartsWith($projectRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Package must stay inside workspace' }
  Remove-Item -LiteralPath $resolvedPackage -Recurse -Force
 }
 New-Item -ItemType Directory -Force "$packageDir/bin","$packageDir/_internal" | Out-Null
