@@ -125,6 +125,9 @@ func (p Profile) ValidateMTS() error {
 	if p.InternetMode != "" && p.InternetMode != "direct" && p.InternetMode != "proxy" {
 		return errors.New("Выберите прямое подключение или внешний HTTP/HTTPS-прокси.")
 	}
+	if p.InternetMode == "proxy" && p.ICEMode != "tcp" {
+		return errors.New("Для корпоративного HTTP/HTTPS-прокси выберите ICE TCP: UDP через HTTP CONNECT не передаётся.")
+	}
 	if p.InternetMode == "proxy" {
 		if _, _, err := Address(p.Proxy); err != nil {
 			return fmt.Errorf("Внешний прокси: %w", err)
