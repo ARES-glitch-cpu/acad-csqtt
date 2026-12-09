@@ -43,7 +43,7 @@
   let unsubscribe:undefined|(()=>void);
   void backend().Initial().then(data=>{
    if(disposed)return;
-   profile={...defaults,...data.profile,provider:'mtslink',transport:'vp8channel',tun:'0'};
+   profile={...defaults,...data.profile,provider:'mtslink',transport:'vp8channel',tun:data.profile.tun||'0'};
    accept(data.state);
    error=data.error;
    loading=false;
@@ -56,7 +56,6 @@
  function dirty(){
   profile.provider='mtslink';
   profile.transport='vp8channel';
-  profile.tun='0';
   saveRevision++;
   saveMessage='Сохранение…';
   void backend().SetDraft({...profile},remember).catch(e=>error=String(e));
@@ -87,10 +86,17 @@
   finally{action=false;}
  }
  async function mode(value:string){
+  if(profile.tun==='1')return;
   profile.system_proxy=value;
   dirty();
   try{await flush();await backend().SetSystemProxy(value==='1');}
   catch(e){error=String(e);}
+ }
+ function setTun(enabled:boolean){
+  if(running)return;
+  profile.tun=enabled?'1':'0';
+  if(enabled)profile.system_proxy='0';
+  dirty();
  }
  async function checkUpdates(){
   state={...state,updateChecking:true};
@@ -146,7 +152,14 @@
       <h2>{statusTitle}</h2><p aria-live="polite">{state.message}</p>
      </div>
      <div class="mode-row">
-      <label class="check"><input type="checkbox" checked={profile.system_proxy==='1'} disabled={!state.ready} on:change={e=>void mode(e.currentTarget.checked?'1':'0')}/><span>Системный прокси Windows</span></label><small class="muted">{state.ready?'Перенаправляет HTTP/HTTPS Windows через 127.0.0.1:'+profile.http_port:'Станет доступен после готовности локального прокси.'}</small>
+      <div>
+       <label class="check"><input type="checkbox" checked={profile.system_proxy==='1'} disabled={!state.ready||profile.tun==='1'} on:change={e=>void mode(e.currentTarget.checked?'1':'0')}/><span>Системный прокси Windows</span></label>
+       <small class="muted">{profile.tun==='1'?'Отключён: системный TUN перехватывает весь трафик.':state.ready?'HTTP/HTTPS Windows через 127.0.0.1:'+profile.http_port:'Доступен после запуска локального прокси.'}</small>
+      </div>
+      <div>
+       <label class="check"><input type="checkbox" checked={profile.tun==='1'} disabled={running} on:change={e=>setTun(e.currentTarget.checked)}/><span>TUN — весь компьютер</span></label>
+       <small class="muted">{profile.tun==='1'?'Весь IPv4/IPv6-трафик Windows через MTS Link. Нужен запуск от имени администратора.':'Выберите до подключения; нужен корпоративный HTTP-прокси и ICE TCP.'}</small>
+      </div>
      </div>
      <div class="corporate-row">
       <div><strong>Транспорт</strong><span>VP8Channel · ICE {profile.ice_mode.toUpperCase()} · UDP relay {profile.udp_relay==='1'?'включён':'выключен'}</span></div>
@@ -168,7 +181,7 @@
      </div>
      <button class="btn full" disabled={!state.ready||state.status==='checking'} on:click={()=>void backend().CheckInternet()}><Icon name="refresh" size={16}/>Проверить интернет</button>
      <button class="text-button" on:click={()=>page='settings'}>Настройки подключения<Icon name="arrow" size={14}/></button>
-     <p class="session-note">Системный прокси направляет обычный трафик Windows через локальный HTTP-прокси. Режим TUN пока недоступен.</p>
+     <p class="session-note">{profile.tun==='1'?'Встроенный TUN направляет системный трафик через локальный SOCKS5 MTS Link. Корпоративный прокси olcRTC закреплён вне TUN.':'Системный прокси направляет HTTP/HTTPS-приложения Windows через локальный HTTP-прокси.'}</p>
     </aside>
    </div>
   </div>
@@ -179,11 +192,12 @@
      <Fields disabled={running} bind:profile changed={dirty} fields={[{key:'mts_profile',label:'Профиль olcRTC',secret:true,hint:'Вставьте olcrtc://mtslink?...; ключ хранится в локальном profile.json.'}]}/>
     </section>
     <section class="card settings-card">
-     <h2>Транспорт и ICE</h2><p>Для MTS Link используется проверенный видеотранспорт VP8Channel.</p>
+     <h2>Транспорт и ICE</h2><p>VP8Channel использует FPS как частоту кадров, а batch — как размер пачки. Это не число одновременных соединений.</p>
      <label class="field"><span>Транспорт</span><input value="VP8Channel" disabled/></label>
      <Fields disabled={running} bind:profile changed={dirty} fields={[
       {key:'fps',label:'FPS (1–120)'},
       {key:'batch_size',label:'Размер batch (1–4096)'},
+      {key:'max_streams',label:'Максимум одновременных потоков (1–2048)',hint:'Ограничивает число одновременных TCP-соединений через локальный прокси.'},
       {key:'ice_mode',label:'ICE-режим',options:['tcp','udp','both']}
      ]}/>
     </section>
