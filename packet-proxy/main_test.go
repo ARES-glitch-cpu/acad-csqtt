@@ -85,7 +85,7 @@ func TestSOCKSAndHTTPOverIPPackets(t *testing.T) {
 			if e != nil {
 				return
 			}
-			go serveSOCKS(c, a.DialContext)
+			go serveSOCKS(context.Background(), c, a.DialContext, nil)
 		}
 	}()
 	t.Run("SOCKS_CONNECT", func(t *testing.T) {
@@ -172,10 +172,10 @@ func TestLoopbackOnly(t *testing.T) {
 func TestSOCKSAuthRejected(t *testing.T) {
 	c, s := net.Pipe()
 	defer c.Close()
-	go serveSOCKS(s, func(context.Context, string, string) (net.Conn, error) {
+	go serveSOCKS(context.Background(), s, func(context.Context, string, string) (net.Conn, error) {
 		t.Error("unexpected dial")
 		return nil, io.EOF
-	})
+	}, nil)
 	c.SetDeadline(time.Now().Add(time.Second))
 	c.Write([]byte{5, 1, 2})
 	var reply [2]byte
