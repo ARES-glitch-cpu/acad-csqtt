@@ -14,6 +14,7 @@ export interface Profile {
   password: string;
   hashes: string;
   proxy: string;
+  proxy_scheme: string;
   proxy_user: string;
   proxy_password: string;
   socks_port: string;
@@ -41,5 +42,5 @@ export const defaults: Profile = {
   role: 'client', share_link: '', client_password: '', dns: '',
   server: '', password: '', hashes: '', proxy: '', proxy_user: '', proxy_password: '',
   socks_port: '1080', http_port: '8080', workers: '6', turn: '', obfs: 'unified', srtp: 'auto',
-  generation: '0', salt: '', internet_mode: 'direct', system_proxy: '0', tun: '0'
+  generation: '0', salt: '', internet_mode: 'direct', proxy_scheme: 'http', system_proxy: '0', tun: '0'
 };
