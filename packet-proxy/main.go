@@ -512,7 +512,12 @@ func serveSOCKSUDP(parent context.Context, control net.Conn, requestedHost strin
 	defer localRelay.Close()
 	defer upstreamControl.Close()
 	defer upstreamRelay.Close()
-	bound := localRelay.LocalAddr().(*net.UDPAddr)
+	bound, ok := localRelay.LocalAddr().(*net.UDPAddr)
+	if !ok || bound.Port < 1 || bound.Port > 65535 {
+		reply(1)
+		return
+	}
+	// UDP ASSOCIATE must return the actual loopback relay port, not port zero.
 	if _, err := control.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, byte(bound.Port >> 8), byte(bound.Port)}); err != nil {
 		return
 	}
