@@ -50,7 +50,7 @@ func run() error {
 	udpEnabled := os.Getenv("OLCRTC_UDP") != "0"
 
 	mobile.SetLogWriter(logWriter{secrets: []string{key, os.Getenv("OLCRTC_PROXY_USER"), os.Getenv("OLCRTC_PROXY_PASSWORD")}})
-	rt := mobile.New()
+	rt := mobile.NewDesktop()
 	if err := rt.SetProvider("mtslink"); err != nil { return err }
 	if err := rt.SetTransport("vp8channel"); err != nil { return err }
 	if err := rt.SetRoom(room); err != nil { return err }
