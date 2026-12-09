@@ -302,3 +302,71 @@ func TestSOCKSAuthRejected(t *testing.T) {
 		t.Fatal(reply)
 	}
 }
+
+
+func reserveLoopbackTCPAddress(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return address
+}
+
+func waitForLoopbackListener(t *testing.T, address string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp4", address, 100*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("local proxy listener did not become ready at %s", address)
+}
+
+func TestMTSProxyModeStaysAliveUntilStopped(t *testing.T) {
+	upstream, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+
+	socksAddress := reserveLoopbackTCPAddress(t)
+	httpAddress := reserveLoopbackTCPAddress(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	controller := newProxyController(httpAddress, false)
+	defer controller.restore()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runMTSProxyMode(ctx, cancel, upstream.Addr().String(), socksAddress, httpAddress, controller)
+	}()
+
+	waitForLoopbackListener(t, socksAddress)
+	waitForLoopbackListener(t, httpAddress)
+
+	select {
+	case err := <-done:
+		t.Fatalf("MTS proxy helper exited immediately after readiness: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("MTS proxy helper failed while stopping: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("MTS proxy helper did not stop after cancellation")
+	}
+}
