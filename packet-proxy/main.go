@@ -17,6 +17,7 @@ import (
 	"strings"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.zx2c4.com/wireguard/tun/netstack"
@@ -27,6 +28,15 @@ type udpAssociationFactory func(context.Context) (net.Conn, *net.UDPConn, error)
 
 var bypassUpdates = make(chan netip.Addr, 128)
 
+type trafficCounters struct {
+	active   atomic.Int64
+	upload   atomic.Uint64
+	download atomic.Uint64
+}
+
+var mtsTraffic trafficCounters
+
+
 func main() {
 	core := flag.String("core", "127.0.0.1:9000", "Local CSQTT packet socket")
 	ip := flag.String("ip", "", "IPv4 assigned by TUNCONF")
@@ -35,10 +45,12 @@ func main() {
 	web := flag.String("http", "127.0.0.1:8080", "HTTP proxy listener")
 	mode := flag.String("mode", "proxy", "proxy, tun, or mts-proxy")
 	upstreamSocks := flag.String("upstream-socks", "", "Loopback SOCKS5 server used by MTS Link proxy mode")
+	maxStreams := flag.Int("max-streams", 128, "Maximum simultaneous MTS Link TCP streams (1-2048)")
 	bypass := flag.String("bypass-ip", "", "Physical IPv4 destinations outside TUN")
 	parent := flag.Int("parent-pid", 0, "Parent GUI process")
 	systemProxy := flag.Bool("system-proxy", false, "Set Windows system proxy after readiness")
 	recoverTUN := flag.Bool("recover-tun", false, "Recover an interrupted TUN session")
+	recoverMTSTUN := flag.Bool("recover-mts-tun", false, "Recover an interrupted MTS Link TUN session")
 	tunUDS := flag.String("tun-uds", "", "Linux abstract Unix socket for passing the TUN file descriptor")
 	recoverProxy := flag.Bool("recover-proxy", false, "Restore an orphaned Windows proxy")
 	flag.Parse()
@@ -54,6 +66,12 @@ func main() {
 		}
 		return
 	}
+	if *recoverMTSTUN {
+		if _, err := recoverMtsTunState(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	controller := newProxyController(*web, *systemProxy)
@@ -62,7 +80,17 @@ func main() {
 	go watchParentProcess(uint32(*parent), cancel)
 	var err error
 	if *mode == "mts-proxy" {
-		err = runMTSProxyMode(ctx, cancel, *upstreamSocks, *socks, *web, controller)
+		if *maxStreams < 1 || *maxStreams > 2048 {
+			err = fmt.Errorf("--max-streams must be between 1 and 2048")
+		} else {
+			err = runMTSProxyMode(ctx, cancel, *upstreamSocks, *socks, *web, *maxStreams, controller)
+		}
+	} else if *mode == "mts-tun" {
+		if *maxStreams < 1 || *maxStreams > 2048 {
+			err = fmt.Errorf("--max-streams must be between 1 and 2048")
+		} else {
+			err = runMTSProxyTUNMode(ctx, cancel, *upstreamSocks, *socks, *web, *bypass, *dns, *maxStreams, controller)
+		}
 	} else {
 		ready := func(dial dialer) error { return runProxies(ctx, cancel, *socks, *web, dial, controller, "PROXY_READY", nil) }
 		if *mode == "tun" {
@@ -89,16 +117,17 @@ func main() {
 // runProxies intentionally returns after startup because the regular CSQTT
 // TUN modes continue their own lifecycle loop. The standalone MTS proxy mode
 // has no such outer loop, so it must wait here until STOP or parent exit.
-func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSocks, socks, web string, controller *proxyController) error {
+func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSocks, socks, web string, maxStreams int, controller *proxyController) error {
 	if err := loopback(upstreamSocks); err != nil {
 		return err
 	}
+	baseDial := withStreamLimit(socks5Dialer(upstreamSocks), maxStreams)
 	err := runProxies(
 		ctx,
 		cancel,
 		socks,
 		web,
-		socks5Dialer(upstreamSocks),
+		baseDial,
 		controller,
 		"MTS_PROXY_READY",
 		func(ctx context.Context) (net.Conn, *net.UDPConn, error) {
@@ -108,7 +137,66 @@ func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSoc
 	if err != nil {
 		return err
 	}
+	go reportMTSStats(ctx)
 	<-ctx.Done()
+	return nil
+}
+
+// reportMTSStats sends live counters to the desktop window once per second.
+func reportMTSStats(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			fmt.Printf("MTS_STATS active=%d upload=%d download=%d\n",
+				mtsTraffic.active.Load(), mtsTraffic.upload.Load(), mtsTraffic.download.Load())
+		}
+	}
+}
+
+// withStreamLimit caps simultaneous TCP tunnels without confusing them with
+// VP8Channel FPS or batch size.
+func withStreamLimit(base dialer, maximum int) dialer {
+	if maximum < 1 {
+		maximum = 128
+	}
+	slots := make(chan struct{}, maximum)
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+			return nil, fmt.Errorf("MTS Link reached the configured limit of %d active streams", maximum)
+		}
+		conn, err := base(ctx, network, address)
+		if err != nil {
+			<-slots
+			return nil, err
+		}
+		return &limitedConn{Conn: conn, release: func() { <-slots }}, nil
+	}
+}
+
+type limitedConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}
+
+func (c *limitedConn) CloseWrite() error {
+	if closer, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return closer.CloseWrite()
+	}
 	return nil
 }
 
@@ -424,19 +512,40 @@ func loopback(value string) error {
 }
 
 func bridge(client net.Conn, remote net.Conn) {
+	mtsTraffic.active.Add(1)
+	defer mtsTraffic.active.Add(-1)
 	defer remote.Close()
 	done := make(chan struct{})
 	go func() {
-		io.Copy(remote, client)
+		copyTraffic(remote, client, &mtsTraffic.upload)
 		if closer, ok := remote.(interface{ CloseWrite() error }); ok {
-			closer.CloseWrite()
+			_ = closer.CloseWrite()
 		}
 		close(done)
 	}()
-	io.Copy(client, remote)
-	client.Close()
-	remote.Close()
+	copyTraffic(client, remote, &mtsTraffic.download)
+	_ = client.Close()
+	_ = remote.Close()
 	<-done
+}
+
+func copyTraffic(dst net.Conn, src net.Conn, counter *atomic.Uint64) {
+	buffer := make([]byte, 32*1024)
+	for {
+		n, readErr := src.Read(buffer)
+		if n > 0 {
+			written, writeErr := dst.Write(buffer[:n])
+			if written > 0 {
+				counter.Add(uint64(written))
+			}
+			if writeErr != nil || written != n {
+				return
+			}
+		}
+		if readErr != nil {
+			return
+		}
+	}
 }
 
 func serveSOCKS(parent context.Context, client net.Conn, dial dialer, udpFactory udpAssociationFactory) {
