@@ -62,9 +62,7 @@ func main() {
 	go watchParentProcess(uint32(*parent), cancel)
 	var err error
 	if *mode == "mts-proxy" {
-		if err = loopback(*upstreamSocks); err == nil {
-			err = runProxies(ctx, cancel, *socks, *web, socks5Dialer(*upstreamSocks), controller, "MTS_PROXY_READY", func(ctx context.Context) (net.Conn, *net.UDPConn, error) { return socks5UDPAssociate(ctx, *upstreamSocks) })
-		}
+		err = runMTSProxyMode(ctx, cancel, *upstreamSocks, *socks, *web, controller)
 	} else {
 		ready := func(dial dialer) error { return runProxies(ctx, cancel, *socks, *web, dial, controller, "PROXY_READY", nil) }
 		if *mode == "tun" {
@@ -85,6 +83,34 @@ func main() {
 	}
 }
 
+
+
+// runMTSProxyMode keeps the helper process alive after its listeners are ready.
+// runProxies intentionally returns after startup because the regular CSQTT
+// TUN modes continue their own lifecycle loop. The standalone MTS proxy mode
+// has no such outer loop, so it must wait here until STOP or parent exit.
+func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSocks, socks, web string, controller *proxyController) error {
+	if err := loopback(upstreamSocks); err != nil {
+		return err
+	}
+	err := runProxies(
+		ctx,
+		cancel,
+		socks,
+		web,
+		socks5Dialer(upstreamSocks),
+		controller,
+		"MTS_PROXY_READY",
+		func(ctx context.Context) (net.Conn, *net.UDPConn, error) {
+			return socks5UDPAssociate(ctx, upstreamSocks)
+		},
+	)
+	if err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return nil
+}
 
 func socks5Dialer(upstream string) dialer {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
