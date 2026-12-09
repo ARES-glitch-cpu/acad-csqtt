@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -278,15 +279,34 @@ func (m *Manager) helperLocked() {
 	}
 	p := m.profile
 	if p.Provider == "mtslink" {
+		maxStreams, err := strconv.Atoi(p.MaxStreams)
+		if err != nil || maxStreams < 1 || maxStreams > 2048 {
+			maxStreams = 128
+		}
+		mode := "mts-proxy"
+		systemProxy := p.SystemProxy == "1"
 		args := []string{
 			filepath.Join(m.Directory, "bin", HelperBinaryName()),
-			"--mode", "mts-proxy",
+			"--mode", mode,
 			"--upstream-socks", fmt.Sprintf("127.0.0.1:%d", m.upstreamPort),
 			"--socks", "127.0.0.1:" + p.SocksPort,
 			"--http", "127.0.0.1:" + p.HTTPPort,
+			"--max-streams", strconv.Itoa(maxStreams),
 			"--parent-pid", fmt.Sprint(os.Getpid()),
-			"--system-proxy=" + fmt.Sprint(p.SystemProxy == "1"),
 		}
+		if p.Tun == "1" {
+			mode = "mts-tun"
+			args[2] = mode
+			systemProxy = false
+			proxyHost, _, _ := Address(p.Proxy)
+			dns := strings.TrimSpace(p.DNS)
+			if dns == "" {
+				dns = "8.8.8.8"
+			}
+			args = append(args, "--bypass-ip", proxyHost, "--dns", dns)
+			m.log("MTS Link: включаю системный TUN через локальный SOCKS5; требуется административный запуск.")
+		}
+		args = append(args, "--system-proxy="+fmt.Sprint(systemProxy))
 		helper, err := m.launch(args, os.Environ(), "helper", m.session)
 		if err != nil {
 			m.log("Не удалось запустить локальные прокси для MTS Link.")
@@ -294,7 +314,11 @@ func (m *Manager) helperLocked() {
 			return
 		}
 		m.helper = helper
-		m.log("MTS Link готов. Поднимаю локальные SOCKS5 и HTTP-прокси.")
+		if p.Tun == "1" {
+			m.log("MTS Link готов. Настраиваю системный TUN и маршруты Windows.")
+		} else {
+			m.log("MTS Link готов. Поднимаю локальные SOCKS5 и HTTP-прокси.")
+		}
 		return
 	}
 	if m.configIP == "" {
@@ -410,7 +434,18 @@ func (m *Manager) consume(session uint64, kind, line string) {
 		m.helperLocked()
 		return
 	}
-	if kind == "helper" && (strings.HasPrefix(line, "PROXY_READY") || strings.HasPrefix(line, "MTS_PROXY_READY")) {
+	if kind == "helper" && strings.HasPrefix(line, "MTS_STATS ") {
+		var active int
+		var upload, download uint64
+		if _, err := fmt.Sscanf(line, "MTS_STATS active=%d upload=%d download=%d", &active, &upload, &download); err == nil {
+			m.state.Active = active
+			m.state.Upload = upload
+			m.state.Download = download
+			m.state.Revision++
+		}
+		return
+	}
+	if kind == "helper" && (strings.HasPrefix(line, "PROXY_READY") || strings.HasPrefix(line, "MTS_PROXY_READY") || strings.HasPrefix(line, "MTS_TUN_READY")) {
 		m.state.Ready = true
 		m.set("checking", "Проверяю доступ в интернет…")
 		go m.CheckInternet()
@@ -433,7 +468,9 @@ func (m *Manager) Stop() {
 	done := make(chan struct{})
 	m.stopDone = done
 	m.session++
-	core, helper, tun := m.core, m.helper, m.profile.Tun == "1"
+	core, helper := m.core, m.helper
+	tun := m.profile.Tun == "1"
+	mtsTun := m.profile.Provider == "mtslink" && tun
 	m.core = nil
 	m.helper = nil
 	m.state.Ready = false
@@ -462,7 +499,7 @@ func (m *Manager) Stop() {
 				<-p.done
 			}
 		}
-		m.Recover(tun)
+		m.Recover(tun, mtsTun)
 		m.mu.Lock()
 		m.state.Active = 0
 		m.state.Ready = false
@@ -481,10 +518,14 @@ func (m *Manager) Close() {
 		<-done
 	}
 }
-func (m *Manager) Recover(tun bool) {
+func (m *Manager) Recover(tun, mtsTun bool) {
 	flags := []string{"--recover-proxy"}
 	if tun {
-		flags = append(flags, "--recover-tun")
+		if mtsTun {
+			flags = append(flags, "--recover-mts-tun")
+		} else {
+			flags = append(flags, "--recover-tun")
+		}
 	}
 	for _, flag := range flags {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
