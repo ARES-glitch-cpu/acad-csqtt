@@ -128,7 +128,7 @@ func ParseUpdate(data []byte, current string) (*Update, error) {
 	if release.Draft || release.Prerelease || !newer(release.Tag, current) || !strings.HasPrefix(release.Tag, "v") {
 		return nil, nil
 	}
-	file := "CSQTT-" + release.Tag + "-Win10-x64.zip"
+	file := "CSQTT-MTS-" + release.Tag + "-Win10-x64.zip"
 	page := "https://github.com/" + repository + "/releases/tag/" + release.Tag
 	for _, a := range release.Assets {
 		if a.Name == file && a.State == "uploaded" && a.URL == "https://github.com/"+repository+"/releases/download/"+release.Tag+"/"+file {
