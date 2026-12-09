@@ -390,17 +390,35 @@ func TestMTSStreamLimitReleasesSlotOnClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dial(context.Background(), "tcp", "example.test:443"); err == nil {
-		t.Fatal("second stream exceeded configured limit")
+	secondReady := make(chan net.Conn, 1)
+	secondErr := make(chan error, 1)
+	go func() {
+		conn, err := dial(context.Background(), "tcp", "example.test:443")
+		if err != nil {
+			secondErr <- err
+			return
+		}
+		secondReady <- conn
+	}()
+	select {
+	case conn := <-secondReady:
+		_ = conn.Close()
+		t.Fatal("second stream bypassed the configured concurrency limit")
+	case err := <-secondErr:
+		t.Fatalf("queued stream failed before a slot was released: %v", err)
+	case <-time.After(100 * time.Millisecond):
 	}
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}
-	second, err := dial(context.Background(), "tcp", "example.test:443")
-	if err != nil {
-		t.Fatalf("slot was not released after close: %v", err)
+	select {
+	case err := <-secondErr:
+		t.Fatalf("queued stream failed after slot release: %v", err)
+	case second := <-secondReady:
+		_ = second.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued stream did not start after a slot was released")
 	}
-	_ = second.Close()
 }
 
 func TestMTSBridgeCountsLiveTraffic(t *testing.T) {
