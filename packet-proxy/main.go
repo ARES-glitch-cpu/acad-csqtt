@@ -122,7 +122,11 @@ func main() {
 // runProxies intentionally returns after startup because the regular CSQTT
 // TUN modes continue their own lifecycle loop. The standalone MTS proxy mode
 // has no such outer loop, so it must wait here until STOP or parent exit.
-func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSocks, socks, web string, maxStreams int, controller *proxyController, profile string) error {
+func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSocks, socks, web string, maxStreams int, controller *proxyController, profiles ...string) error {
+	profile := "stable"
+	if len(profiles) > 0 && profiles[0] != "" {
+		profile = profiles[0]
+	}
 	upstreams, err := parseMTSUpstreams(upstreamSocks)
 	if err != nil {
 		return err
