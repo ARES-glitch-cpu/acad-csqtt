@@ -278,3 +278,30 @@ func TestMTSLinkCommandExportsEffectiveNetworkProfileAndPacing(t *testing.T) {
 		t.Fatalf("runtime clamp mutated the saved profile: FPS=%s Batch=%s", p.FPS, p.BatchSize)
 	}
 }
+
+
+func TestMTSHelperStatsParseAdaptiveStreamTelemetry(t *testing.T) {
+	m := NewManager(t.TempDir(), "1.4.1")
+	m.session = 43
+	m.consume(43, "helper", "MTS_STATS active=3 upload=1048576 download=2097152 upload_kbps=256.5 download_kbps=2048.0 streams_active=6 streams_limit=8 streams_ceiling=12 streams_waiting=2")
+	state := m.Snapshot()
+	if state.Active != 3 || state.Upload != 1048576 || state.Download != 2097152 {
+		t.Fatalf("unexpected byte counters: active=%d upload=%d download=%d", state.Active, state.Upload, state.Download)
+	}
+	if state.UploadKbps != 256.5 || state.DownloadKbps != 2048.0 ||
+		state.StreamsActive != 6 || state.StreamsLimit != 8 || state.StreamsCeiling != 12 || state.StreamsWaiting != 2 {
+		t.Fatalf("unexpected adaptive telemetry: upload=%.1f download=%.1f active=%d limit=%d ceiling=%d waiting=%d",
+			state.UploadKbps, state.DownloadKbps, state.StreamsActive, state.StreamsLimit, state.StreamsCeiling, state.StreamsWaiting)
+	}
+}
+
+func TestMTSNetworkProfileNormalization(t *testing.T) {
+	for input, want := range map[string]string{
+		"stable": "stable", "balanced": "balanced", "performance": "performance",
+		"": "stable", "typo": "stable",
+	} {
+		if got := normalizedMTSNetworkProfile(input); got != want {
+			t.Fatalf("normalized profile %q = %q, want %q", input, got, want)
+		}
+	}
+}
