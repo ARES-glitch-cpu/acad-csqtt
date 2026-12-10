@@ -642,6 +642,9 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 				if result.conn != nil {
 					_ = result.conn.Close()
 				}
+				// The winner has already converted its reservation to active.
+				// Every result still in this channel is a cancelled loser.
+				p.releasePending(result.index)
 			}
 		}()
 	}
