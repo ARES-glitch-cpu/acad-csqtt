@@ -279,6 +279,15 @@ func (m *Manager) startMTS(p Profile) error {
 	return nil
 }
 
+func normalizedMTSNetworkProfile(profile string) string {
+	switch profile {
+	case "balanced", "performance":
+		return profile
+	default:
+		return "stable"
+	}
+}
+
 func (m *Manager) helperLocked() {
 	if m.helper != nil || !m.ready || m.core == nil || m.state.Status == "stopping" {
 		return
@@ -308,6 +317,7 @@ func (m *Manager) helperLocked() {
 			"--socks", "127.0.0.1:" + p.SocksPort,
 			"--http", "127.0.0.1:" + p.HTTPPort,
 			"--max-streams", strconv.Itoa(maxStreams),
+			"--network-profile", normalizedMTSNetworkProfile(p.NetworkProfile),
 			"--parent-pid", fmt.Sprint(os.Getpid()),
 		}
 		if p.Tun == "1" {
