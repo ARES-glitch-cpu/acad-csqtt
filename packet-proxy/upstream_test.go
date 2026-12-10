@@ -79,10 +79,21 @@ func TestMTSUpstreamPoolQuarantinesTransportFailures(t *testing.T) {
 	pool.mu.Lock()
 	state := pool.health[1]
 	pool.mu.Unlock()
-	if state.failures != 0 || !state.openUntil.IsZero() || state.active != 1 {
-		t.Fatalf("successful half-open probe did not restore endpoint: %#v", state)
+	if state.failures != 1 || state.successes != 1 || !state.openUntil.IsZero() || state.active != 1 {
+		t.Fatalf("one successful half-open probe must not fully restore endpoint: %#v", state)
 	}
 	pool.markReleased(1)
+
+	for i := 0; i < mtsEndpointRecoverySuccesses-1; i++ {
+		pool.markConnected(1)
+		pool.markReleased(1)
+	}
+	pool.mu.Lock()
+	state = pool.health[1]
+	pool.mu.Unlock()
+	if state.failures != 0 || state.successes != 0 || state.active != 0 {
+		t.Fatalf("sustained successful probes did not restore endpoint: %#v", state)
+	}
 }
 
 func TestMTSChannelFailureClassification(t *testing.T) {
@@ -137,5 +148,28 @@ func TestMTSUpstreamCooldownUsesExponentialBackoff(t *testing.T) {
 		if actual < expected || actual > expected+100*time.Millisecond {
 			t.Fatalf("failure %d cooldown = %s, want about %s", i+1, actual, expected)
 		}
+	}
+}
+
+
+func TestMTSUpstreamPoolSingleSuccessDoesNotEraseConsecutiveFailures(t *testing.T) {
+	pool := newMTSUpstreamPool([]string{"127.0.0.1:10808"})
+	pool.markFailed(0, errors.New("first transient timeout"))
+	pool.markConnected(0)
+	pool.markReleased(0)
+
+	pool.mu.Lock()
+	state := pool.health[0]
+	pool.mu.Unlock()
+	if state.failures != 1 || state.successes != 1 {
+		t.Fatalf("single successful connection erased failure history: %#v", state)
+	}
+
+	pool.markFailed(0, errors.New("second timeout"))
+	pool.mu.Lock()
+	state = pool.health[0]
+	pool.mu.Unlock()
+	if state.failures != 2 || state.successes != 0 {
+		t.Fatalf("new failure did not reset the recovery streak: %#v", state)
 	}
 }
