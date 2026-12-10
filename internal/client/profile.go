@@ -46,6 +46,7 @@ type Profile struct {
 	Tun           string `json:"tun"`
 	MaxStreams    string `json:"max_streams"`
 	VP8Channels   string `json:"vp8_channels"`
+	NetworkProfile string `json:"network_profile"`
 }
 
 func DefaultProfile() Profile {
@@ -55,7 +56,7 @@ func DefaultProfile() Profile {
 		Role: "client", Proxy: "", ProxyScheme: "http",
 		SocksPort: "1080", HTTPPort: "8080", Workers: "6",
 		Obfs: "unified", SRTP: "auto", Generation: "0",
-		InternetMode: "direct", SystemProxy: "0", Tun: "0", MaxStreams: "32", VP8Channels: "1",
+		InternetMode: "direct", SystemProxy: "0", Tun: "0", MaxStreams: "32", VP8Channels: "2", NetworkProfile: "stable",
 	}
 }
 
@@ -126,6 +127,9 @@ func (p Profile) ValidateMTS() error {
 	}
 	if _, err := parseVP8ChannelCount(p.VP8Channels); err != nil {
 		return err
+	}
+	if p.NetworkProfile != "" && p.NetworkProfile != "stable" && p.NetworkProfile != "balanced" && p.NetworkProfile != "performance" {
+		return errors.New("Выберите профиль сети: stable, balanced или performance.")
 	}
 	if p.SystemProxy != "0" && p.SystemProxy != "1" {
 		return errors.New("Неверное значение системного прокси.")
