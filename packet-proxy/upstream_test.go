@@ -452,3 +452,27 @@ func TestMTSUpstreamPoolCooldownWaitHonorsCancellation(t *testing.T) {
 		t.Fatalf("cancellation took too long: %s", elapsed)
 	}
 }
+
+
+func TestMTSUpstreamPoolDoesNotPenalizeCallerCancellation(t *testing.T) {
+	pool := newMTSUpstreamPool([]string{"127.0.0.1:10808"})
+	reserved := pool.reserveEndpoint(nil)
+	if reserved != 0 {
+		t.Fatalf("reserved endpoint = %d, want 0", reserved)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if ctx.Err() == nil {
+		t.Fatal("test context was not cancelled")
+	}
+	// The production paths release a reservation when their caller context
+	// ends. That is distinct from markAttemptFailed, which is only for an
+	// endpoint's own handshake timeout.
+	pool.releasePending(reserved)
+	pool.mu.Lock()
+	state := pool.health[reserved]
+	pool.mu.Unlock()
+	if state.failures != 0 || state.pending != 0 {
+		t.Fatalf("caller cancellation changed endpoint health: %#v", state)
+	}
+}

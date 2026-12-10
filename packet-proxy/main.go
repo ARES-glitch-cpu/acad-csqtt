@@ -717,7 +717,16 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 			defer workers.Done()
 			attemptCtx, cancel := context.WithTimeout(dialCtx, mtsEndpointDialTimeout)
 			conn, err := socks5Dialer(endpoint)(attemptCtx, network, address)
-			if attemptErr := attemptCtx.Err(); attemptErr != nil {
+			// A caller closing its browser flow is not evidence that the
+			// underlying VP8Channel is unhealthy. Only the per-attempt timer
+			// should count as a transport failure.
+			if ctx.Err() != nil {
+				if conn != nil {
+					_ = conn.Close()
+					conn = nil
+				}
+				err = ctx.Err()
+			} else if attemptErr := attemptCtx.Err(); attemptErr != nil {
 				if conn != nil {
 					_ = conn.Close()
 					conn = nil
@@ -792,6 +801,14 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 
 		case result := <-results:
 			active--
+			if ctx.Err() != nil {
+				if result.conn != nil {
+					_ = result.conn.Close()
+				}
+				p.releasePending(result.index)
+				stopAndDrain()
+				return nil, ctx.Err()
+			}
 			if result.err == nil && result.conn != nil {
 				p.markAttemptConnected(result.index, result.elapsed)
 				stopAndDrain()
@@ -871,6 +888,10 @@ func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, net.Conn,
 				udp = nil
 			}
 			err = attemptErr
+		}
+		if ctx.Err() != nil {
+			p.releasePending(index)
+			return nil, nil, ctx.Err()
 		}
 		if err == nil {
 			p.markAttemptConnected(index, elapsed)
