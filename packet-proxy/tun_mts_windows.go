@@ -62,7 +62,7 @@ func runMTSProxyTUNMode(
 	if err := requireWintunDLL(); err != nil {
 		return err
 	}
-	pool := &mtsUpstreamPool{endpoints: upstreams}
+	pool := newMTSUpstreamPool(upstreams)
 
 	// TUN and the Windows system-proxy registry setting are mutually exclusive.
 	if err := controller.setEnabled(false); err != nil {
