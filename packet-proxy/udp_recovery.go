@@ -65,6 +65,15 @@ func serveSOCKSUDP(
 	}()
 
 	upstreamControl, upstreamRelay, err := factory(ctx)
+	if ctx.Err() != nil {
+		if upstreamControl != nil {
+			_ = upstreamControl.Close()
+		}
+		if upstreamRelay != nil {
+			_ = upstreamRelay.Close()
+		}
+		return
+	}
 	if err != nil || upstreamControl == nil || upstreamRelay == nil {
 		if upstreamControl != nil {
 			_ = upstreamControl.Close()

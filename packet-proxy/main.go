@@ -192,7 +192,7 @@ type mtsUpstreamPool struct {
 	mu           sync.Mutex
 	health       []mtsEndpointHealth
 	next         int
-	connectSlots chan struct{}
+	upstreamOpenSlots chan struct{}
 	openWaiting  atomic.Int64
 }
 
@@ -200,21 +200,21 @@ func newMTSUpstreamPool(endpoints []string) *mtsUpstreamPool {
 	return &mtsUpstreamPool{
 		endpoints:    append([]string(nil), endpoints...),
 		health:       make([]mtsEndpointHealth, len(endpoints)),
-		connectSlots: make(chan struct{}, mtsMaxConcurrentConnects),
+		upstreamOpenSlots: make(chan struct{}, mtsMaxConcurrentConnects),
 	}
 }
 
-// acquireConnectSlot bounds only new TCP CONNECT handshakes. Established
+// acquireUpstreamOpenSlot bounds only new TCP CONNECT handshakes. Established
 // tunnels keep flowing; excess browser opens wait locally rather than flooding
 // smux/KCP with a burst of SYN and CONNECT frames.
-func (p *mtsUpstreamPool) acquireConnectSlot(ctx context.Context) (func(), error) {
+func (p *mtsUpstreamPool) acquireUpstreamOpenSlot(ctx context.Context) (func(), error) {
 	p.openWaiting.Add(1)
 	select {
-	case p.connectSlots <- struct{}{}:
+	case p.upstreamOpenSlots <- struct{}{}:
 		p.openWaiting.Add(-1)
 		var once sync.Once
 		return func() {
-			once.Do(func() { <-p.connectSlots })
+			once.Do(func() { <-p.upstreamOpenSlots })
 		}, nil
 	case <-ctx.Done():
 		p.openWaiting.Add(-1)
@@ -532,8 +532,8 @@ func (p *mtsUpstreamPool) healthSummary() string {
 		parts = append(parts, fmt.Sprintf("ch%d=%s active=%d pending=%d socks_connect_ms=%d failures=%d cooldown_ms=%d",
 			index+1, status, state.active, state.pending, state.lastConnect.Milliseconds(), state.failures, remaining.Milliseconds()))
 	}
-	return fmt.Sprintf("%s | connect_opens=%d/%d waiting=%d",
-		strings.Join(parts, " | "), len(p.connectSlots), cap(p.connectSlots), p.openWaiting.Load())
+	return fmt.Sprintf("%s | upstream_opens=%d/%d waiting=%d",
+		strings.Join(parts, " | "), len(p.upstreamOpenSlots), cap(p.upstreamOpenSlots), p.openWaiting.Load())
 }
 
 // isMTSChannelFailure deliberately excludes a SOCKS CONNECT rejection returned
@@ -664,7 +664,7 @@ func (c *trackedMTSUDPConn) Close() error {
 // channel instead of making a browser connection wait through the old
 // per-endpoint 25-second timeout.
 func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (net.Conn, error) {
-	releaseConnectSlot, err := p.acquireConnectSlot(ctx)
+	releaseConnectSlot, err := p.acquireUpstreamOpenSlot(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -867,6 +867,12 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 // Each UDP association is pinned to one VP8Channel. Established relay errors
 // are attributed to that channel so the pool can cool it down before retrying.
 func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, net.Conn, error) {
+	releaseOpenSlot, slotErr := p.acquireUpstreamOpenSlot(ctx)
+	if slotErr != nil {
+		return nil, nil, slotErr
+	}
+	defer releaseOpenSlot()
+
 	attempted := make(map[int]bool, len(p.endpoints))
 	var lastErr error
 	for len(attempted) < len(p.endpoints) {
@@ -896,6 +902,12 @@ func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, net.Conn,
 			err = attemptErr
 		}
 		if ctx.Err() != nil {
+			if control != nil {
+				_ = control.Close()
+			}
+			if udp != nil {
+				_ = udp.Close()
+			}
 			p.releasePending(index)
 			return nil, nil, ctx.Err()
 		}

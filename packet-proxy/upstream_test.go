@@ -348,20 +348,20 @@ func TestMTSUpstreamPoolAllowsOnlyOneHalfOpenProbePerChannel(t *testing.T) {
 
 func TestMTSConnectAdmissionQueueHonorsContextCancellation(t *testing.T) {
 	pool := newMTSUpstreamPool([]string{"127.0.0.1:10808"})
-	pool.connectSlots = make(chan struct{}, 1)
+	pool.upstreamOpenSlots = make(chan struct{}, 1)
 
-	releaseFirst, err := pool.acquireConnectSlot(context.Background())
+	releaseFirst, err := pool.acquireUpstreamOpenSlot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pool.connectSlots) != 1 {
-		t.Fatalf("connect slots in use = %d, want 1", len(pool.connectSlots))
+	if len(pool.upstreamOpenSlots) != 1 {
+		t.Fatalf("upstream open slots in use = %d, want 1", len(pool.upstreamOpenSlots))
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, acquireErr := pool.acquireConnectSlot(ctx)
+		_, acquireErr := pool.acquireUpstreamOpenSlot(ctx)
 		done <- acquireErr
 	}()
 
@@ -371,7 +371,7 @@ func TestMTSConnectAdmissionQueueHonorsContextCancellation(t *testing.T) {
 	}
 	if pool.openWaiting.Load() != 1 {
 		releaseFirst()
-		t.Fatalf("waiting connect opens = %d, want 1", pool.openWaiting.Load())
+		t.Fatalf("waiting upstream opens = %d, want 1", pool.openWaiting.Load())
 	}
 	cancel()
 	select {
@@ -386,11 +386,11 @@ func TestMTSConnectAdmissionQueueHonorsContextCancellation(t *testing.T) {
 	}
 	if waiting := pool.openWaiting.Load(); waiting != 0 {
 		releaseFirst()
-		t.Fatalf("waiting connect opens after cancellation = %d, want 0", waiting)
+		t.Fatalf("waiting upstream opens after cancellation = %d, want 0", waiting)
 	}
 	releaseFirst()
-	if inFlight := len(pool.connectSlots); inFlight != 0 {
-		t.Fatalf("connect slots after release = %d, want 0", inFlight)
+	if inFlight := len(pool.upstreamOpenSlots); inFlight != 0 {
+		t.Fatalf("upstream open slots after release = %d, want 0", inFlight)
 	}
 }
 
