@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"errors"
+	"net"
+	"testing"
+	"time"
+)
 
 func TestParseMTSUpstreams(t *testing.T) {
 	got, err := parseMTSUpstreams("127.0.0.1:10808,127.0.0.1:10809")
@@ -22,11 +27,115 @@ func TestParseMTSUpstreams(t *testing.T) {
 	}
 }
 
-func TestMTSUpstreamPoolRoundRobin(t *testing.T) {
-	pool := &mtsUpstreamPool{endpoints: []string{"127.0.0.1:10808", "127.0.0.1:10809", "127.0.0.1:10810"}}
-	for i, want := range []string{"127.0.0.1:10808", "127.0.0.1:10809", "127.0.0.1:10810", "127.0.0.1:10808"} {
-		if got := pool.nextEndpoint(); got != want {
-			t.Fatalf("selection %d: got %s, want %s", i, got, want)
+func TestMTSUpstreamPoolPrefersLeastActiveHealthyEndpoint(t *testing.T) {
+	pool := newMTSUpstreamPool([]string{
+		"127.0.0.1:10808",
+		"127.0.0.1:10809",
+		"127.0.0.1:10810",
+	})
+
+	pool.markConnected(0)
+	got := pool.pickEndpoint(nil)
+	if got == 0 {
+		t.Fatal("pool selected the endpoint with an active tunnel over idle endpoints")
+	}
+	if got < 0 || got >= len(pool.endpoints) {
+		t.Fatalf("invalid endpoint index: %d", got)
+	}
+
+	pool.markConnected(got)
+	pool.mu.Lock()
+	for i := range pool.health {
+		if i != got && i != 0 {
+			pool.health[i].active = 2
+		}
+	}
+	pool.mu.Unlock()
+
+	got = pool.pickEndpoint(nil)
+	if got == 0 && pool.health[0].active != 1 {
+		t.Fatal("selected endpoint with a higher active count")
+	}
+}
+
+func TestMTSUpstreamPoolQuarantinesTransportFailures(t *testing.T) {
+	pool := newMTSUpstreamPool([]string{
+		"127.0.0.1:10808",
+		"127.0.0.1:10809",
+		"127.0.0.1:10810",
+	})
+	pool.markFailed(1, errors.New("MTS Link SOCKS5 unavailable: connection refused"))
+
+	got := pool.pickEndpoint(nil)
+	if got == 1 {
+		t.Fatal("pool selected a channel during its failure cooldown")
+	}
+	got = pool.pickEndpoint(map[int]bool{got: true})
+	if got == 1 {
+		t.Fatal("pool retried a quarantined channel before healthy alternatives")
+	}
+
+	pool.markConnected(1)
+	pool.mu.Lock()
+	state := pool.health[1]
+	pool.mu.Unlock()
+	if state.failures != 0 || !state.openUntil.IsZero() || state.active != 1 {
+		t.Fatalf("successful half-open probe did not restore endpoint: %#v", state)
+	}
+	pool.markReleased(1)
+}
+
+func TestMTSChannelFailureClassification(t *testing.T) {
+	if !isMTSChannelFailure(errors.New("MTS Link SOCKS5 CONNECT reply: EOF")) {
+		t.Fatal("SOCKS transport EOF was not classified as a channel failure")
+	}
+	if !isMTSChannelFailure(&net.DNSError{Err: "i/o timeout", IsTimeout: true}) {
+		t.Fatal("network timeout was not classified as a channel failure")
+	}
+	if isMTSChannelFailure(errors.New("MTS Link SOCKS5 CONNECT rejected (code 4)")) {
+		t.Fatal("destination-level SOCKS rejection must not quarantine a healthy channel")
+	}
+}
+
+func TestTrackedMTSConnReleasesActiveSlotOnce(t *testing.T) {
+	pool := newMTSUpstreamPool([]string{"127.0.0.1:10808"})
+	pool.markConnected(0)
+	client, peer := net.Pipe()
+	defer peer.Close()
+
+	tracked := &trackedMTSConn{Conn: client, release: func() { pool.markReleased(0) }}
+	if err := tracked.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = tracked.Close()
+
+	pool.mu.Lock()
+	active := pool.health[0].active
+	pool.mu.Unlock()
+	if active != 0 {
+		t.Fatalf("active count after close = %d, want 0", active)
+	}
+}
+
+func TestMTSUpstreamCooldownUsesExponentialBackoff(t *testing.T) {
+	pool := newMTSUpstreamPool([]string{"127.0.0.1:10808"})
+	want := []time.Duration{
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		30 * time.Second,
+		30 * time.Second,
+	}
+	for i, expected := range want {
+		before := time.Now()
+		pool.markFailed(0, errors.New("MTS Link SOCKS5 unavailable: test"))
+		pool.mu.Lock()
+		until := pool.health[0].openUntil
+		pool.mu.Unlock()
+		actual := until.Sub(before)
+		if actual < expected || actual > expected+100*time.Millisecond {
+			t.Fatalf("failure %d cooldown = %s, want about %s", i+1, actual, expected)
 		}
 	}
 }
