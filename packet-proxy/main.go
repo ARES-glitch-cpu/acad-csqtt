@@ -167,7 +167,7 @@ func parseMTSUpstreams(raw string) ([]string, error) {
 }
 
 const (
-	mtsEndpointDialTimeout       = 5 * time.Second
+	mtsEndpointDialTimeout       = 8 * time.Second
 	mtsEndpointCooldown          = 2 * time.Second
 	mtsEndpointMaxCooldown       = 30 * time.Second
 	mtsEndpointRecoverySuccesses = 3
