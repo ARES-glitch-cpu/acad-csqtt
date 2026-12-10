@@ -505,3 +505,29 @@ func TestMTSCooldownWaitDoesNotOccupyUpstreamOpenSlots(t *testing.T) {
 		})
 	}
 }
+
+
+func TestMTSUpstreamPoolPrefersLowerLatencyAtEqualLoad(t *testing.T) {
+	pool := newMTSUpstreamPool([]string{"127.0.0.1:10808", "127.0.0.1:10809"})
+	pool.health[0].lastConnect = 700 * time.Millisecond
+	pool.health[1].lastConnect = 120 * time.Millisecond
+
+	got := pool.reserveEndpoint(nil)
+	if got != 1 {
+		t.Fatalf("selected endpoint %d, want the lower-latency channel 1", got)
+	}
+	pool.releasePending(got)
+}
+
+func TestMTSUpstreamPoolLoadOutweighsLatencyPenalty(t *testing.T) {
+	pool := newMTSUpstreamPool([]string{"127.0.0.1:10808", "127.0.0.1:10809"})
+	pool.health[0].active = 1
+	pool.health[0].lastConnect = 50 * time.Millisecond
+	pool.health[1].lastConnect = 8 * time.Second
+
+	got := pool.reserveEndpoint(nil)
+	if got != 1 {
+		t.Fatalf("selected endpoint %d, want the less-loaded channel despite its higher RTT", got)
+	}
+	pool.releasePending(got)
+}
