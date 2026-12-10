@@ -46,6 +46,7 @@ func main() {
 	mode := flag.String("mode", "proxy", "proxy, tun, or mts-proxy")
 	upstreamSocks := flag.String("upstream-socks", "", "Loopback SOCKS5 server used by MTS Link proxy mode")
 	maxStreams := flag.Int("max-streams", 32, "Maximum simultaneous MTS Link TCP streams (1-2048)")
+	networkProfile := flag.String("network-profile", "stable", "MTS Link stream admission profile: stable, balanced, or performance")
 	bypass := flag.String("bypass-ip", "", "Physical IPv4 destinations outside TUN")
 	parent := flag.Int("parent-pid", 0, "Parent GUI process")
 	systemProxy := flag.Bool("system-proxy", false, "Set Windows system proxy after readiness")
@@ -82,14 +83,18 @@ func main() {
 	if *mode == "mts-proxy" {
 		if *maxStreams < 1 || *maxStreams > 2048 {
 			err = fmt.Errorf("--max-streams must be between 1 and 2048")
+		} else if !validMTSNetworkProfile(*networkProfile) {
+			err = fmt.Errorf("--network-profile must be stable, balanced, or performance")
 		} else {
-			err = runMTSProxyMode(ctx, cancel, *upstreamSocks, *socks, *web, *maxStreams, controller)
+			err = runMTSProxyMode(ctx, cancel, *upstreamSocks, *socks, *web, *maxStreams, controller, *networkProfile)
 		}
 	} else if *mode == "mts-tun" {
 		if *maxStreams < 1 || *maxStreams > 2048 {
 			err = fmt.Errorf("--max-streams must be between 1 and 2048")
+		} else if !validMTSNetworkProfile(*networkProfile) {
+			err = fmt.Errorf("--network-profile must be stable, balanced, or performance")
 		} else {
-			err = runMTSProxyTUNMode(ctx, cancel, *upstreamSocks, *socks, *web, *bypass, *dns, *maxStreams, controller)
+			err = runMTSProxyTUNMode(ctx, cancel, *upstreamSocks, *socks, *web, *bypass, *dns, *maxStreams, controller, *networkProfile)
 		}
 	} else {
 		ready := func(dial dialer) error { return runProxies(ctx, cancel, *socks, *web, dial, controller, "PROXY_READY", nil) }
@@ -117,13 +122,15 @@ func main() {
 // runProxies intentionally returns after startup because the regular CSQTT
 // TUN modes continue their own lifecycle loop. The standalone MTS proxy mode
 // has no such outer loop, so it must wait here until STOP or parent exit.
-func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSocks, socks, web string, maxStreams int, controller *proxyController) error {
+func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSocks, socks, web string, maxStreams int, controller *proxyController, profile string) error {
 	upstreams, err := parseMTSUpstreams(upstreamSocks)
 	if err != nil {
 		return err
 	}
+	mtsNetworkProfile = profile
 	pool := newMTSUpstreamPool(upstreams)
-	baseDial := withStreamLimit(pool.dial, maxStreams)
+	streamGate := newAdaptiveStreamGate(maxStreams, profile)
+	baseDial := withAdaptiveStreamGate(pool.dial, streamGate)
 	err = runProxies(
 		ctx,
 		cancel,
@@ -137,7 +144,9 @@ func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSoc
 	if err != nil {
 		return err
 	}
-	go reportMTSStats(ctx, pool)
+	go reportMTSStats(ctx, pool, streamGate)
+	active, limit, ceiling, waiting := streamGate.snapshot()
+	fmt.Printf("MTS_STREAM_POLICY profile=%s active=%d limit=%d ceiling=%d waiting=%d\n", profile, active, limit, ceiling, waiting)
 	<-ctx.Done()
 	return nil
 }
@@ -164,6 +173,17 @@ func parseMTSUpstreams(raw string) ([]string, error) {
 		endpoints = append(endpoints, endpoint)
 	}
 	return endpoints, nil
+}
+
+var mtsNetworkProfile = "stable"
+
+func validMTSNetworkProfile(profile string) bool {
+	switch profile {
+	case "stable", "balanced", "performance":
+		return true
+	default:
+		return false
+	}
 }
 
 const (
@@ -950,17 +970,28 @@ func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, net.Conn,
 }
 
 // reportMTSStats sends live byte counters and per-channel SOCKS handshake health.
-func reportMTSStats(ctx context.Context, pool *mtsUpstreamPool) {
+func reportMTSStats(ctx context.Context, pool *mtsUpstreamPool, gate *adaptiveStreamGate) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	lastAt := time.Now()
+	lastUpload, lastDownload := mtsTraffic.upload.Load(), mtsTraffic.download.Load()
 	ticks := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			fmt.Printf("MTS_STATS active=%d upload=%d download=%d\n",
-				mtsTraffic.active.Load(), mtsTraffic.upload.Load(), mtsTraffic.download.Load())
+		case now := <-ticker.C:
+			upload, download := mtsTraffic.upload.Load(), mtsTraffic.download.Load()
+			elapsed := now.Sub(lastAt).Seconds()
+			var uploadKbps, downloadKbps float64
+			if elapsed > 0 {
+				uploadKbps = float64(upload-lastUpload) * 8 / elapsed / 1000
+				downloadKbps = float64(download-lastDownload) * 8 / elapsed / 1000
+			}
+			lastAt, lastUpload, lastDownload = now, upload, download
+			active, limit, ceiling, waiting := gate.snapshot()
+			fmt.Printf("MTS_STATS active=%d upload=%d download=%d upload_kbps=%.1f download_kbps=%.1f streams_active=%d streams_limit=%d streams_ceiling=%d streams_waiting=%d\n",
+				mtsTraffic.active.Load(), upload, download, uploadKbps, downloadKbps, active, limit, ceiling, waiting)
 			ticks++
 			if pool != nil && ticks%5 == 0 {
 				fmt.Printf("MTS_CHANNELS %s\n", pool.healthSummary())
@@ -969,28 +1000,10 @@ func reportMTSStats(ctx context.Context, pool *mtsUpstreamPool) {
 	}
 }
 
-// withStreamLimit caps simultaneous TCP tunnels across the VP8Channel pool.
+// withStreamLimit is retained for tests and non-profile callers. Production
+// MTS modes pass a shared adaptive gate to all TCP dials.
 func withStreamLimit(base dialer, maximum int) dialer {
-	if maximum < 1 {
-		maximum = 32
-	}
-	slots := make(chan struct{}, maximum)
-	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		// Queue excess browser connections instead of rejecting them.
-		// Each VP8Channel has a finite congestion window; the global queue
-		// smooths bursts before they are distributed across the available peers.
-		select {
-		case slots <- struct{}{}:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		conn, err := base(ctx, network, address)
-		if err != nil {
-			<-slots
-			return nil, err
-		}
-		return &limitedConn{Conn: conn, release: func() { <-slots }}, nil
-	}
+	return withAdaptiveStreamGate(base, newAdaptiveStreamGate(maximum, "stable"))
 }
 
 type limitedConn struct {
