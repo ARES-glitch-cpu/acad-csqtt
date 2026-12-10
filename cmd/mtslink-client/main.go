@@ -68,6 +68,21 @@ func batchForChannel(totalBatch, channelCount, channelIndex int) int {
 	return batch
 }
 
+const channelStartStagger = 350 * time.Millisecond
+
+// channelStagger spaces independent WebRTC/KCP runtimes so they do not all
+// negotiate or rejoin the same room in one burst.
+func channelStagger(index int) time.Duration {
+	if index < 2 {
+		return 0
+	}
+	return time.Duration(index-1) * channelStartStagger
+}
+
+func channelRetryDelay(index int, backoff time.Duration) time.Duration {
+	return backoff + channelStagger(index)
+}
+
 func waitRetry(stop <-chan struct{}, delay time.Duration) bool {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -159,6 +174,12 @@ func sendChannelEvent(stop <-chan struct{}, events chan<- channelEvent, event ch
 
 func runChannel(stop <-chan struct{}, events chan<- channelEvent, channel channelRuntime) {
 	backoff := 2 * time.Second
+	if delay := channelStagger(channel.index); delay > 0 {
+		fmt.Printf("MTS_CHANNEL_STARTING channel=%d stagger=%s\n", channel.index, delay)
+		if !waitRetry(stop, delay) {
+			return
+		}
+	}
 	for {
 		select {
 		case <-stop:
@@ -169,7 +190,7 @@ func runChannel(stop <-chan struct{}, events chan<- channelEvent, channel channe
 
 		if err := channel.runtime.Start(); err != nil {
 			fmt.Printf("MTS_CHANNEL_ERROR channel=%d start=%v\n", channel.index, err)
-			if !waitRetry(stop, backoff) {
+			if !waitRetry(stop, channelRetryDelay(channel.index, backoff)) {
 				return
 			}
 			backoff = min(backoff*2, 30*time.Second)
@@ -178,7 +199,7 @@ func runChannel(stop <-chan struct{}, events chan<- channelEvent, channel channe
 		if err := channel.runtime.WaitReady(90000); err != nil {
 			_ = channel.runtime.Stop(10000)
 			fmt.Printf("MTS_CHANNEL_ERROR channel=%d readiness=%v\n", channel.index, err)
-			if !waitRetry(stop, backoff) {
+			if !waitRetry(stop, channelRetryDelay(channel.index, backoff)) {
 				return
 			}
 			backoff = min(backoff*2, 30*time.Second)
@@ -207,7 +228,7 @@ func runChannel(stop <-chan struct{}, events chan<- channelEvent, channel channe
 			return
 		}
 		fmt.Printf("MTS_RECONNECTING channel=%d session ended; rejoining room\n", channel.index)
-		if !waitRetry(stop, backoff) {
+		if !waitRetry(stop, channelRetryDelay(channel.index, backoff)) {
 			return
 		}
 		backoff = min(backoff*2, 30*time.Second)
