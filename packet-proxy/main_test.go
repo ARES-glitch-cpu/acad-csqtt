@@ -471,3 +471,43 @@ func TestMTSBridgeCountsLiveTraffic(t *testing.T) {
 		t.Fatalf("download counter=%d", got)
 	}
 }
+
+func TestMTSIPv6ConnectRejectedImmediately(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	dialCalled := false
+	go serveSOCKS(context.Background(), server, func(context.Context, string, string) (net.Conn, error) {
+		dialCalled = true
+		return nil, errors.New("IPv6 must not reach the upstream dialer")
+	}, nil)
+
+	if err := client.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var greeting [2]byte
+	if _, err := io.ReadFull(client, greeting[:]); err != nil || greeting != [2]byte{5, 0} {
+		t.Fatalf("unexpected SOCKS greeting reply %v: %v", greeting, err)
+	}
+
+	ip := net.ParseIP("2606:4700:4700::1111").To16()
+	request := append([]byte{5, 1, 0, 4}, ip...)
+	request = append(request, 0x01, 0xbb) // port 443
+	if _, err := client.Write(request); err != nil {
+		t.Fatal(err)
+	}
+	var reply [10]byte
+	if _, err := io.ReadFull(client, reply[:]); err != nil {
+		t.Fatal(err)
+	}
+	if reply[0] != 5 || reply[1] != 4 {
+		t.Fatalf("expected immediate host-unreachable reply for IPv6, got %v", reply)
+	}
+	if dialCalled {
+		t.Fatal("IPv6 CONNECT unexpectedly reached the IPv4-only upstream dialer")
+	}
+}
