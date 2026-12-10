@@ -34,6 +34,7 @@ func runMTSProxyTUNMode(
 	upstreamSocks, socks, web, bypassIP, dns string,
 	maxStreams int,
 	controller *proxyController,
+	profiles ...string,
 ) error {
 	if err := requireElevated(); err != nil {
 		return err
@@ -64,13 +65,18 @@ func runMTSProxyTUNMode(
 	if err := requireWintunDLL(); err != nil {
 		return err
 	}
+	profile := "stable"
+	if len(profiles) > 0 && profiles[0] != "" {
+		profile = profiles[0]
+	}
 	pool := newMTSUpstreamPool(upstreams)
+	streamGate := newAdaptiveStreamGate(maxStreams, profile)
 
 	// TUN and the Windows system-proxy registry setting are mutually exclusive.
 	if err := controller.setEnabled(false); err != nil {
 		return fmt.Errorf("не удалось отключить системный прокси перед TUN: %w", err)
 	}
-	baseDial := withStreamLimit(pool.dial, maxStreams)
+	baseDial := withAdaptiveStreamGate(pool.dial, streamGate)
 	err = runProxies(
 		ctx,
 		cancel,
@@ -195,10 +201,13 @@ func runMTSProxyTUNMode(
 		}
 	}
 
-	go reportMTSStats(ctx, pool)
-	fmt.Printf("MTS_TUN_READY interface=%s socks=%s dns=%s bypass=%s private_bypass=%s max_streams=%d\n",
+	go reportMTSStats(ctx, pool, streamGate)
+	activeStreams, streamLimit, streamCeiling, waitingStreams := streamGate.snapshot()
+	fmt.Printf("MTS_TUN_READY interface=%s socks=%s dns=%s bypass=%s private_bypass=%s max_streams=%d profile=%s adaptive_limit=%d waiting=%d\n",
 		iface.Name, socks, strings.Join(dnsServers, ","), strings.Join(bypassIPStrings(bypassIPs), ","),
-		strings.Join(mtsPrivateBypassPrefixStrings(), ","), maxStreams)
+		strings.Join(mtsPrivateBypassPrefixStrings(), ","), maxStreams, profile, streamLimit, waitingStreams)
+	fmt.Printf("MTS_STREAM_POLICY profile=%s active=%d limit=%d ceiling=%d waiting=%d\n",
+		profile, activeStreams, streamLimit, streamCeiling, waitingStreams)
 
 	watchdogErr := make(chan error, 1)
 	go watchMTSLocalServices(ctx, iface.Name, socks, watchdogErr)
