@@ -49,7 +49,22 @@ func serveSOCKSUDP(
 	}
 	defer localRelay.Close()
 
-	upstreamControl, upstreamRelay, err := factory(parent)
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+
+	// Observe the application's TCP control socket before waiting for a
+	// recovering upstream endpoint. A browser may close UDP ASSOCIATE while
+	// every VP8Channel is cooling down; that must cancel the wait immediately.
+	go func() {
+		var one [1]byte
+		_, readErr := clientControl.Read(one[:])
+		if readErr == nil {
+			readErr = io.EOF
+		}
+		cancel()
+	}()
+
+	upstreamControl, upstreamRelay, err := factory(ctx)
 	if err != nil || upstreamControl == nil || upstreamRelay == nil {
 		if upstreamControl != nil {
 			_ = upstreamControl.Close()
@@ -60,7 +75,7 @@ func serveSOCKSUDP(
 		if err == nil {
 			err = fmt.Errorf("upstream UDP association returned an empty connection")
 		}
-		if parent.Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
 		reply(4)
@@ -81,9 +96,6 @@ func serveSOCKSUDP(
 		_ = upstreamRelay.Close()
 		return
 	}
-
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
 
 	current := &mtsUDPAssociation{control: upstreamControl, relay: upstreamRelay}
 	var associationMu sync.RWMutex
@@ -130,17 +142,6 @@ func serveSOCKSUDP(
 			}
 		}()
 	}
-
-	// The outer SOCKS control TCP connection belongs to the application. A
-	// closed application socket ends this association and releases its relay.
-	go func() {
-		var one [1]byte
-		_, readErr := clientControl.Read(one[:])
-		if readErr == nil {
-			readErr = io.EOF
-		}
-		cancel()
-	}()
 
 	// Receive datagrams from the application and preserve the local relay port.
 	go func() {
