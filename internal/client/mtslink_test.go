@@ -223,3 +223,58 @@ func TestCorporateHTTPProxyRequiresTCPICE(t *testing.T) {
 		t.Fatalf("MTSLinkCommand should accept TCP ICE with a corporate HTTP proxy: %v", err)
 	}
 }
+
+
+func TestMTSNetworkProfileCapsRuntimeBurstWithoutChangingSavedValues(t *testing.T) {
+	tests := []struct {
+		name       string
+		profile    string
+		fps        int
+		batch      int
+		wantFPS    int
+		wantBatch  int
+	}{
+		{name: "stable profile caps bursts", profile: "stable", fps: 60, batch: 256, wantFPS: 24, wantBatch: 32},
+		{name: "balanced profile keeps moderate defaults", profile: "balanced", fps: 60, batch: 128, wantFPS: 30, wantBatch: 64},
+		{name: "performance profile keeps requested settings", profile: "performance", fps: 60, batch: 128, wantFPS: 60, wantBatch: 128},
+		{name: "stable never raises user-selected values", profile: "stable", fps: 15, batch: 16, wantFPS: 15, wantBatch: 16},
+		{name: "unknown profile safely falls back to stable", profile: "unknown", fps: 60, batch: 128, wantFPS: 24, wantBatch: 32},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fps, batch := effectiveMTSVP8Options(normalizedNetworkProfile(tt.profile), tt.fps, tt.batch)
+			if fps != tt.wantFPS || batch != tt.wantBatch {
+				t.Fatalf("effective options = FPS %d Batch %d, want FPS %d Batch %d",
+					fps, batch, tt.wantFPS, tt.wantBatch)
+			}
+		})
+	}
+}
+
+func TestMTSLinkCommandExportsEffectiveNetworkProfileAndPacing(t *testing.T) {
+	p := DefaultProfile()
+	p.MTSProfile = testMTSURI
+	p.FPS = "60"
+	p.BatchSize = "256"
+	p.VP8Channels = "2"
+	p.NetworkProfile = "stable"
+	_, env, err := MTSLinkCommandWithPorts(t.TempDir(), p, []int{10888, 10889})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(env, "\n")
+	for _, want := range []string{
+		"OLCRTC_FPS=24",
+		"OLCRTC_BATCH_SIZE=32",
+		"OLCRTC_CHANNELS=2",
+		"OLCRTC_NETWORK_PROFILE=stable",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("runtime environment is missing %q: %s", want, joined)
+		}
+	}
+	// The draft remains the user's chosen value; the clamp is runtime-only.
+	if p.FPS != "60" || p.BatchSize != "256" {
+		t.Fatalf("runtime clamp mutated the saved profile: FPS=%s Batch=%s", p.FPS, p.BatchSize)
+	}
+}
