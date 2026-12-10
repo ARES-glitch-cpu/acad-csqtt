@@ -122,7 +122,7 @@ func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSoc
 	if err != nil {
 		return err
 	}
-	pool := &mtsUpstreamPool{endpoints: upstreams}
+	pool := newMTSUpstreamPool(upstreams)
 	baseDial := withStreamLimit(pool.dial, maxStreams)
 	err = runProxies(
 		ctx,
@@ -166,27 +166,200 @@ func parseMTSUpstreams(raw string) ([]string, error) {
 	return endpoints, nil
 }
 
+const (
+	mtsEndpointDialTimeout = 5 * time.Second
+	mtsEndpointCooldown   = 2 * time.Second
+	mtsEndpointMaxCooldown = 30 * time.Second
+)
+
+type mtsEndpointHealth struct {
+	active   int
+	failures int
+	openUntil time.Time
+}
+
 type mtsUpstreamPool struct {
 	endpoints []string
-	next      atomic.Uint64
+	mu        sync.Mutex
+	health    []mtsEndpointHealth
+	next      int
 }
 
-func (p *mtsUpstreamPool) nextEndpoint() string {
-	index := (p.next.Add(1) - 1) % uint64(len(p.endpoints))
-	return p.endpoints[index]
+func newMTSUpstreamPool(endpoints []string) *mtsUpstreamPool {
+	return &mtsUpstreamPool{
+		endpoints: append([]string(nil), endpoints...),
+		health:    make([]mtsEndpointHealth, len(endpoints)),
+	}
 }
 
-// dial distributes each new TCP tunnel over independent VP8Channel runtimes.
-// If one local runtime is temporarily unavailable, it tries the remaining ones.
+// pickEndpoint prefers a channel with fewer live tunnels and skips channels
+// whose local SOCKS/KCP path has recently failed. If every channel is cooling
+// down, it probes the one whose cooldown expires first.
+func (p *mtsUpstreamPool) pickEndpoint(excluded map[int]bool) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.endpoints) == 0 {
+		return -1
+	}
+	if len(p.health) != len(p.endpoints) {
+		p.health = make([]mtsEndpointHealth, len(p.endpoints))
+	}
+
+	now := time.Now()
+	best, bestActive, bestDistance := -1, int(^uint(0)>>1), len(p.endpoints)+1
+	for i, state := range p.health {
+		if excluded[i] || state.openUntil.After(now) {
+			continue
+		}
+		distance := (i - p.next + len(p.endpoints)) % len(p.endpoints)
+		if state.active < bestActive || (state.active == bestActive && distance < bestDistance) {
+			best, bestActive, bestDistance = i, state.active, distance
+		}
+	}
+	if best < 0 {
+		// All remaining paths are cooling down. Make one half-open probe
+		// against the earliest one rather than waiting for every timer.
+		var earliest time.Time
+		for i, state := range p.health {
+			if excluded[i] {
+				continue
+			}
+			if best < 0 || state.openUntil.Before(earliest) {
+				best, earliest = i, state.openUntil
+			}
+		}
+	}
+	if best >= 0 {
+		p.next = (best + 1) % len(p.endpoints)
+	}
+	return best
+}
+
+func (p *mtsUpstreamPool) markConnected(index int) {
+	p.mu.Lock()
+	if index < 0 || index >= len(p.health) {
+		p.mu.Unlock()
+		return
+	}
+	state := &p.health[index]
+	recovered := state.failures > 0
+	state.active++
+	state.failures = 0
+	state.openUntil = time.Time{}
+	p.mu.Unlock()
+	if recovered {
+		log.Printf("MTS Link VP8Channel %d recovered; returning it to the connection pool", index+1)
+	}
+}
+
+func (p *mtsUpstreamPool) markReleased(index int) {
+	p.mu.Lock()
+	if index >= 0 && index < len(p.health) && p.health[index].active > 0 {
+		p.health[index].active--
+	}
+	p.mu.Unlock()
+}
+
+func (p *mtsUpstreamPool) markFailed(index int, cause error) {
+	p.mu.Lock()
+	if index < 0 || index >= len(p.health) {
+		p.mu.Unlock()
+		return
+	}
+	state := &p.health[index]
+	state.failures++
+	shift := state.failures - 1
+	if shift > 4 {
+		shift = 4
+	}
+	cooldown := mtsEndpointCooldown * time.Duration(1<<shift)
+	if cooldown > mtsEndpointMaxCooldown {
+		cooldown = mtsEndpointMaxCooldown
+	}
+	state.openUntil = time.Now().Add(cooldown)
+	failures := state.failures
+	p.mu.Unlock()
+	log.Printf("MTS Link VP8Channel %d temporarily deprioritized for %s after transport failure (%d consecutive): %v",
+		index+1, cooldown, failures, cause)
+}
+
+// isMTSChannelFailure deliberately excludes a SOCKS CONNECT rejection returned
+// by the egress server: host-unreachable/refused can describe the destination,
+// not a broken VP8Channel. Only failed local SOCKS handshakes and transport
+// timeouts/closures trip the channel circuit breaker.
+func isMTSChannelFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var networkErr net.Error
+	if errors.As(err, &networkErr) && networkErr.Timeout() {
+		return true
+	}
+	message := err.Error()
+	for _, marker := range []string{
+		"MTS Link SOCKS5 unavailable",
+		"MTS Link SOCKS5 greeting",
+		"MTS Link SOCKS5 CONNECT:",
+		"MTS Link SOCKS5 CONNECT reply:",
+		"MTS Link SOCKS5 UDP control connect",
+		"MTS Link SOCKS5 UDP greeting",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+type trackedMTSConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *trackedMTSConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}
+
+func (c *trackedMTSConn) CloseWrite() error {
+	if closer, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return closer.CloseWrite()
+	}
+	return nil
+}
+
+// dial distributes new tunnels to the least-loaded healthy VP8Channel. A
+// short, bounded SOCKS handshake lets a slow/dead runtime fail over to another
+// channel instead of making a browser connection wait through the old
+// per-endpoint 25-second timeout.
 func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	attempted := make(map[int]bool, len(p.endpoints))
 	var lastErr error
-	for range p.endpoints {
-		endpoint := p.nextEndpoint()
-		conn, err := socks5Dialer(endpoint)(ctx, network, address)
+	for len(attempted) < len(p.endpoints) {
+		index := p.pickEndpoint(attempted)
+		if index < 0 {
+			break
+		}
+		attempted[index] = true
+		attemptCtx, cancel := context.WithTimeout(ctx, mtsEndpointDialTimeout)
+		conn, err := socks5Dialer(p.endpoints[index])(attemptCtx, network, address)
+		cancel()
 		if err == nil {
-			return conn, nil
+			p.markConnected(index)
+			return &trackedMTSConn{Conn: conn, release: func() { p.markReleased(index) }}, nil
 		}
 		lastErr = err
+		if isMTSChannelFailure(err) {
+			p.markFailed(index, err)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no upstream SOCKS endpoints")
@@ -196,14 +369,28 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 
 // Each UDP association remains pinned to one VP8Channel for its lifetime.
 func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, *net.UDPConn, error) {
+	attempted := make(map[int]bool, len(p.endpoints))
 	var lastErr error
-	for range p.endpoints {
-		endpoint := p.nextEndpoint()
-		control, udp, err := socks5UDPAssociate(ctx, endpoint)
+	for len(attempted) < len(p.endpoints) {
+		index := p.pickEndpoint(attempted)
+		if index < 0 {
+			break
+		}
+		attempted[index] = true
+		attemptCtx, cancel := context.WithTimeout(ctx, mtsEndpointDialTimeout)
+		control, udp, err := socks5UDPAssociate(attemptCtx, p.endpoints[index])
+		cancel()
 		if err == nil {
-			return control, udp, nil
+			p.markConnected(index)
+			return &trackedMTSConn{Conn: control, release: func() { p.markReleased(index) }}, udp, nil
 		}
 		lastErr = err
+		if isMTSChannelFailure(err) {
+			p.markFailed(index, err)
+		}
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no upstream SOCKS endpoints")
