@@ -4,9 +4,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"

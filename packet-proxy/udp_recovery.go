@@ -239,7 +239,10 @@ func serveSOCKSUDP(
 				select {
 				case <-ctx.Done():
 					if !timer.Stop() {
-						<-timer.C
+						select {
+						case <-timer.C:
+						default:
+						}
 					}
 					return
 				case <-timer.C:
@@ -268,6 +271,12 @@ func serveSOCKSUDP(
 				}
 				if reconnectErr == nil {
 					reconnectErr = fmt.Errorf("upstream UDP association returned an empty connection")
+				}
+				if nextControl != nil {
+					_ = nextControl.Close()
+				}
+				if nextRelay != nil {
+					_ = nextRelay.Close()
 				}
 				log.Printf("MTS Link UDP relay reconnect failed; retrying in %s: %v", reconnectDelay, reconnectErr)
 				reconnectDelay *= 2

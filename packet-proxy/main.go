@@ -327,7 +327,7 @@ func (p *mtsUpstreamPool) healthSummary() string {
 		} else if state.failures > 0 {
 			status = "recovering"
 		}
-		parts = append(parts, fmt.Sprintf("ch%d=%s active=%d connect_ms=%d failures=%d cooldown_ms=%d",
+		parts = append(parts, fmt.Sprintf("ch%d=%s active=%d socks_connect_ms=%d failures=%d cooldown_ms=%d",
 			index+1, status, state.active, state.lastConnect.Milliseconds(), state.failures, remaining.Milliseconds()))
 	}
 	return strings.Join(parts, " | ")
@@ -627,9 +627,10 @@ func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, net.Conn,
 		elapsed := time.Since(attemptStarted)
 		if err == nil {
 			p.markConnectedLatency(index, elapsed)
+			var associationFailureOnce sync.Once
 			fail := func(cause error) {
 				if isMTSChannelFailure(cause) {
-					p.markFailed(index, cause)
+					associationFailureOnce.Do(func() { p.markFailed(index, cause) })
 				}
 			}
 			trackedControl := &trackedMTSConn{
@@ -656,8 +657,9 @@ func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, net.Conn,
 
 // reportMTSStats sends live byte counters and per-channel SOCKS handshake health.
 func reportMTSStats(ctx context.Context, pool *mtsUpstreamPool) {
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	ticks := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -665,7 +667,8 @@ func reportMTSStats(ctx context.Context, pool *mtsUpstreamPool) {
 		case <-ticker.C:
 			fmt.Printf("MTS_STATS active=%d upload=%d download=%d\n",
 				mtsTraffic.active.Load(), mtsTraffic.upload.Load(), mtsTraffic.download.Load())
-			if pool != nil {
+			ticks++
+			if pool != nil && ticks%5 == 0 {
 				fmt.Printf("MTS_CHANNELS %s\n", pool.healthSummary())
 			}
 		}
