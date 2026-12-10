@@ -44,6 +44,30 @@ func envInt(name string, fallback, min, max int) (int, error) {
 	return value, nil
 }
 
+// batchForChannel shares the configured batch budget across independent
+// runtimes. Without this split, four channels each publish a full batch and
+// multiply the aggregate burst by four, even though all channels share the
+// same mobile access link and service-side room capacity.
+func batchForChannel(totalBatch, channelCount, channelIndex int) int {
+	if totalBatch < 1 {
+		totalBatch = 1
+	}
+	if channelCount < 1 {
+		channelCount = 1
+	}
+	if channelIndex < 0 {
+		channelIndex = 0
+	}
+	batch := totalBatch / channelCount
+	if channelIndex < totalBatch%channelCount {
+		batch++
+	}
+	if batch < 1 {
+		batch = 1
+	}
+	return batch
+}
+
 func waitRetry(stop <-chan struct{}, delay time.Duration) bool {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -225,7 +249,10 @@ func run() error {
 
 	runtimes := make([]channelRuntime, 0, channels)
 	for i, port := range ports {
-		rt, err := configureChannel(port, fps, batch, room, key, dns, udpEnabled)
+		channelBatch := batchForChannel(batch, channels, i)
+		fmt.Printf("MTS_CHANNEL_CONFIG channel=%d fps=%d batch=%d aggregate_batch=%d channels=%d\n",
+			i+1, fps, channelBatch, batch, channels)
+		rt, err := configureChannel(port, fps, channelBatch, room, key, dns, udpEnabled)
 		if err != nil {
 			return fmt.Errorf("configure VP8Channel %d: %w", i+1, err)
 		}
