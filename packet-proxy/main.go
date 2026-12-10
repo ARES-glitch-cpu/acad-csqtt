@@ -175,7 +175,7 @@ const (
 	mtsEndpointRecoveryPenalty   = 8
 	mtsEndpointHedgeDelay         = 1500 * time.Millisecond
 	mtsEndpointMaxParallelDials   = 2
-	mtsMaxConcurrentConnects      = 12
+	mtsMaxConcurrentUpstreamOpens      = 12
 )
 
 type mtsEndpointHealth struct {
@@ -200,13 +200,13 @@ func newMTSUpstreamPool(endpoints []string) *mtsUpstreamPool {
 	return &mtsUpstreamPool{
 		endpoints:    append([]string(nil), endpoints...),
 		health:       make([]mtsEndpointHealth, len(endpoints)),
-		upstreamOpenSlots: make(chan struct{}, mtsMaxConcurrentConnects),
+		upstreamOpenSlots: make(chan struct{}, mtsMaxConcurrentUpstreamOpens),
 	}
 }
 
-// acquireUpstreamOpenSlot bounds only new TCP CONNECT handshakes. Established
-// tunnels keep flowing; excess browser opens wait locally rather than flooding
-// smux/KCP with a burst of SYN and CONNECT frames.
+// acquireUpstreamOpenSlot bounds new upstream SOCKS handshakes for both TCP
+// CONNECT and UDP ASSOCIATE. Established tunnels and UDP relays keep flowing;
+// excess opens wait locally rather than flooding smux/KCP with control frames.
 func (p *mtsUpstreamPool) acquireUpstreamOpenSlot(ctx context.Context) (func(), error) {
 	p.openWaiting.Add(1)
 	select {

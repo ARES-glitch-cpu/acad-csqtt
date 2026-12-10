@@ -346,7 +346,7 @@ func TestMTSUpstreamPoolAllowsOnlyOneHalfOpenProbePerChannel(t *testing.T) {
 }
 
 
-func TestMTSConnectAdmissionQueueHonorsContextCancellation(t *testing.T) {
+func TestMTSUpstreamOpenAdmissionQueueHonorsContextCancellation(t *testing.T) {
 	pool := newMTSUpstreamPool([]string{"127.0.0.1:10808"})
 	pool.upstreamOpenSlots = make(chan struct{}, 1)
 
