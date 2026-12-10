@@ -192,12 +192,12 @@
      <Fields disabled={running} bind:profile changed={dirty} fields={[{key:'mts_profile',label:'Профиль olcRTC',secret:true,hint:'Вставьте olcrtc://mtslink?...; ключ хранится в локальном profile.json.'}]}/>
     </section>
     <section class="card settings-card">
-     <h2>Транспорт и ICE</h2><p>VP8Channel использует FPS как частоту кадров, а batch — как размер пачки. Это не число одновременных соединений.</p>
+     <h2>Транспорт и ICE</h2><p>FPS задаёт частоту публикации, а общий Batch делится между независимыми каналами: четыре канала не должны создавать четыре независимых максимальных всплеска.</p>
      <label class="field"><span>Транспорт</span><input value="VP8Channel" disabled/></label>
      <Fields disabled={running} bind:profile changed={dirty} fields={[
       {key:'fps',label:'FPS (1–120)'},
-      {key:'batch_size',label:'Размер batch (1–4096)'},
-      {key:'vp8_channels',label:'Независимые VP8Channel (1–4)',options:['1','2','3','4'],hint:'Каждый канал — отдельная сессия MTS Link, WebRTC PeerConnection и KCP. Для первого теста выберите 2.'},
+      {key:'batch_size',label:'Общий Batch (1–4096)',hint:'Общий бюджет пакетов делится между каналами. Например, Batch 64 при четырёх каналах даёт примерно 16 пакетов на канал.'},
+      {key:'vp8_channels',label:'Независимые VP8Channel (1–4)',options:['1','2','3','4'],hint:'Каждый канал — отдельная сессия MTS Link, WebRTC PeerConnection и KCP. Новые TCP-потоки распределяются по наименее загруженному доступному каналу; при сбоях канал временно исключается.'},
       {key:'max_streams',label:'Максимум одновременных потоков (1–2048)',hint:'Общий лимит TCP-соединений на все VP8Channel. Для первого теста оставьте 32.'},
       {key:'ice_mode',label:'ICE-режим',options:['tcp','udp','both']}
      ]}/>
