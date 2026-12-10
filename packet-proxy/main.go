@@ -298,6 +298,10 @@ func isMTSChannelFailure(err error) bool {
 	if errors.As(err, &networkErr) && networkErr.Timeout() {
 		return true
 	}
+	var operationErr *net.OpError
+	if errors.As(err, &operationErr) {
+		return true
+	}
 	message := err.Error()
 	for _, marker := range []string{
 		"MTS Link SOCKS5 unavailable",
