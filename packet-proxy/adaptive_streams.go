@@ -172,7 +172,11 @@ func withAdaptiveStreamGate(base dialer, gate *adaptiveStreamGate) dialer {
 		}
 		started := time.Now()
 		conn, dialErr := base(ctx, network, address)
-		gate.observeDial(time.Since(started), dialErr)
+		// If the caller cancelled while the upstream dial was in progress,
+		// this is not evidence that the shared MTS path is congested.
+		if ctx.Err() == nil {
+			gate.observeDial(time.Since(started), dialErr)
+		}
 		if dialErr != nil {
 			gate.release()
 			return nil, dialErr
