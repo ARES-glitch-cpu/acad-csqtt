@@ -253,10 +253,21 @@ func TestMTSUpstreamPoolHedgesSlowSOCKSHandshake(t *testing.T) {
 	if activeSlow != 0 || activeFast != 1 {
 		t.Fatalf("unexpected active endpoint counts after hedged dial: slow=%d fast=%d", activeSlow, activeFast)
 	}
-	pool.mu.Lock()
-	slowHealth, fastHealth := pool.health[0], pool.health[1]
-	pool.mu.Unlock()
-	if slowHealth.failures != 0 || slowHealth.pending != 0 {
+	var slowHealth, fastHealth mtsEndpointHealth
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		pool.mu.Lock()
+		slowHealth, fastHealth = pool.health[0], pool.health[1]
+		pool.mu.Unlock()
+		if slowHealth.pending == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cancelled losing hedge left a pending reservation: %#v", slowHealth)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if slowHealth.failures != 0 {
 		t.Fatalf("cancelled losing hedge incorrectly penalized the slow channel: %#v", slowHealth)
 	}
 	if fastHealth.failures != 0 || fastHealth.pending != 0 {
