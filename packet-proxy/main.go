@@ -167,14 +167,16 @@ func parseMTSUpstreams(raw string) ([]string, error) {
 }
 
 const (
-	mtsEndpointDialTimeout = 5 * time.Second
-	mtsEndpointCooldown   = 2 * time.Second
-	mtsEndpointMaxCooldown = 30 * time.Second
+	mtsEndpointDialTimeout       = 5 * time.Second
+	mtsEndpointCooldown          = 2 * time.Second
+	mtsEndpointMaxCooldown       = 30 * time.Second
+	mtsEndpointRecoverySuccesses = 3
 )
 
 type mtsEndpointHealth struct {
-	active   int
-	failures int
+	active    int
+	failures  int
+	successes int
 	openUntil time.Time
 }
 
@@ -242,13 +244,23 @@ func (p *mtsUpstreamPool) markConnected(index int) {
 		return
 	}
 	state := &p.health[index]
-	recovered := state.failures > 0
 	state.active++
-	state.failures = 0
 	state.openUntil = time.Time{}
+	recovered := false
+	if state.failures > 0 {
+		state.successes++
+		if state.successes >= mtsEndpointRecoverySuccesses {
+			state.failures = 0
+			state.successes = 0
+			recovered = true
+		}
+	} else {
+		state.successes = 0
+	}
 	p.mu.Unlock()
 	if recovered {
-		log.Printf("MTS Link VP8Channel %d recovered; returning it to the connection pool", index+1)
+		log.Printf("MTS Link VP8Channel %d recovered after %d successful connections; returning it to the healthy pool",
+			index+1, mtsEndpointRecoverySuccesses)
 	}
 }
 
@@ -268,6 +280,7 @@ func (p *mtsUpstreamPool) markFailed(index int, cause error) {
 	}
 	state := &p.health[index]
 	state.failures++
+	state.successes = 0
 	shift := state.failures - 1
 	if shift > 4 {
 		shift = 4
