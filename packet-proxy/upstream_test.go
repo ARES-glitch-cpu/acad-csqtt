@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -171,5 +173,93 @@ func TestMTSUpstreamPoolSingleSuccessDoesNotEraseConsecutiveFailures(t *testing.
 	pool.mu.Unlock()
 	if state.failures != 2 || state.successes != 0 {
 		t.Fatalf("new failure did not reset the recovery streak: %#v", state)
+	}
+}
+
+
+func startFakeSOCKSServer(t *testing.T, replyDelay time.Duration) string {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+				var greeting [3]byte
+				if _, err := io.ReadFull(conn, greeting[:]); err != nil {
+					return
+				}
+				if _, err := conn.Write([]byte{5, 0}); err != nil {
+					return
+				}
+				var request [4]byte
+				if _, err := io.ReadFull(conn, request[:]); err != nil {
+					return
+				}
+				switch request[3] {
+				case 1:
+					if _, err := io.CopyN(io.Discard, conn, 4); err != nil { return }
+				case 3:
+					var size [1]byte
+					if _, err := io.ReadFull(conn, size[:]); err != nil { return }
+					if _, err := io.CopyN(io.Discard, conn, int64(size[0])); err != nil { return }
+				case 4:
+					if _, err := io.CopyN(io.Discard, conn, 16); err != nil { return }
+				default:
+					return
+				}
+				if _, err := io.CopyN(io.Discard, conn, 2); err != nil {
+					return
+				}
+				if replyDelay > 0 {
+					time.Sleep(replyDelay)
+				}
+				_, _ = conn.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0})
+				_, _ = io.Copy(io.Discard, conn)
+			}(conn)
+		}
+	}()
+	return listener.Addr().String()
+}
+
+func TestMTSUpstreamPoolHedgesSlowSOCKSHandshake(t *testing.T) {
+	slow := startFakeSOCKSServer(t, 4*time.Second)
+	fast := startFakeSOCKSServer(t, 10*time.Millisecond)
+	pool := newMTSUpstreamPool([]string{slow, fast})
+
+	started := time.Now()
+	conn, err := pool.dial(context.Background(), "tcp4", "example.test:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	elapsed := time.Since(started)
+	defer conn.Close()
+
+	if elapsed >= 3*time.Second {
+		t.Fatalf("hedged SOCKS dial took %s; expected the backup channel to win before the slow endpoint replies", elapsed)
+	}
+
+	pool.mu.Lock()
+	activeSlow, activeFast := pool.health[0].active, pool.health[1].active
+	pool.mu.Unlock()
+	if activeSlow != 0 || activeFast != 1 {
+		t.Fatalf("unexpected active endpoint counts after hedged dial: slow=%d fast=%d", activeSlow, activeFast)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pool.mu.Lock()
+	activeFast = pool.health[1].active
+	pool.mu.Unlock()
+	if activeFast != 0 {
+		t.Fatalf("winning endpoint active count after close = %d, want 0", activeFast)
 	}
 }
