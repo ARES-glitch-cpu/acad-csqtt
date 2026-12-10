@@ -476,3 +476,32 @@ func TestMTSUpstreamPoolDoesNotPenalizeCallerCancellation(t *testing.T) {
 		t.Fatalf("caller cancellation changed endpoint health: %#v", state)
 	}
 }
+
+
+func TestMTSCooldownWaitDoesNotOccupyUpstreamOpenSlots(t *testing.T) {
+	for _, mode := range []string{"tcp", "udp"} {
+		t.Run(mode, func(t *testing.T) {
+			pool := newMTSUpstreamPool([]string{"127.0.0.1:10808"})
+			pool.upstreamOpenSlots = make(chan struct{}, 1)
+			pool.upstreamOpenSlots <- struct{}{} // Simulate all handshake capacity being busy.
+			pool.markFailed(0, errors.New("test channel outage"))
+			pool.mu.Lock()
+			pool.health[0].openUntil = time.Now().Add(time.Second)
+			pool.mu.Unlock()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+			defer cancel()
+			if mode == "tcp" {
+				_, _ = pool.dial(ctx, "tcp", "example.com:443")
+			} else {
+				_, _, _ = pool.udpAssociate(ctx)
+			}
+			if waiting := pool.openWaiting.Load(); waiting != 0 {
+				t.Fatalf("cooldown wait occupied an upstream-open slot: waiting=%d", waiting)
+			}
+			if inUse := len(pool.upstreamOpenSlots); inUse != 1 {
+				t.Fatalf("reserved upstream-open slots = %d, want the existing 1", inUse)
+			}
+		})
+	}
+}

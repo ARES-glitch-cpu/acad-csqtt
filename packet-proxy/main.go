@@ -664,12 +664,6 @@ func (c *trackedMTSUDPConn) Close() error {
 // channel instead of making a browser connection wait through the old
 // per-endpoint 25-second timeout.
 func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (net.Conn, error) {
-	releaseConnectSlot, err := p.acquireUpstreamOpenSlot(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer releaseConnectSlot()
-
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -711,10 +705,20 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 		attempted[index] = true
 		active++
 		endpoint := p.endpoints[index]
-		attemptStarted := time.Now()
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
+			releaseOpenSlot, slotErr := p.acquireUpstreamOpenSlot(dialCtx)
+			if slotErr != nil {
+				results <- dialResult{index: index, err: slotErr}
+				return
+			}
+			defer releaseOpenSlot()
+
+			// Start the endpoint handshake timeout only after a shared
+			// upstream-open slot is available. Waiting for capacity is not
+			// evidence that this VP8Channel itself is slow.
+			attemptStarted := time.Now()
 			attemptCtx, cancel := context.WithTimeout(dialCtx, mtsEndpointDialTimeout)
 			conn, err := socks5Dialer(endpoint)(attemptCtx, network, address)
 			// A caller closing its browser flow is not evidence that the
@@ -867,12 +871,6 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 // Each UDP association is pinned to one VP8Channel. Established relay errors
 // are attributed to that channel so the pool can cool it down before retrying.
 func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, net.Conn, error) {
-	releaseOpenSlot, slotErr := p.acquireUpstreamOpenSlot(ctx)
-	if slotErr != nil {
-		return nil, nil, slotErr
-	}
-	defer releaseOpenSlot()
-
 	attempted := make(map[int]bool, len(p.endpoints))
 	var lastErr error
 	for len(attempted) < len(p.endpoints) {
@@ -884,11 +882,17 @@ func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, net.Conn,
 			break
 		}
 		attempted[index] = true
+		releaseOpenSlot, slotErr := p.acquireUpstreamOpenSlot(ctx)
+		if slotErr != nil {
+			p.releasePending(index)
+			return nil, nil, slotErr
+		}
 		attemptStarted := time.Now()
 		attemptCtx, cancel := context.WithTimeout(ctx, mtsEndpointDialTimeout)
 		control, udp, err := socks5UDPAssociate(attemptCtx, p.endpoints[index])
 		attemptErr := attemptCtx.Err()
 		cancel()
+		releaseOpenSlot()
 		elapsed := time.Since(attemptStarted)
 		if attemptErr != nil {
 			if control != nil {
