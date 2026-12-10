@@ -26,6 +26,7 @@ const (
 
 type tunBypassRoute struct {
 	IP             string
+	Mask           string // empty in older recovery files means a host route (/32)
 	Gateway        string
 	InterfaceIndex int
 	AddRoute       bool
@@ -45,6 +46,7 @@ type tunRecoveryState struct {
 type routeInfo struct {
 	InterfaceIndex int
 	Gateway        string
+	Prefix         netip.Prefix
 	PrefixLength   int
 	Metric         int
 }
@@ -407,13 +409,20 @@ func findBestIPv4Route(target netip.Addr) (routeInfo, error) {
 		}
 		if prefixLength > best.PrefixLength ||
 			(prefixLength == best.PrefixLength && metric < best.Metric) {
-			best = routeInfo{InterfaceIndex: ifIndex, Gateway: gateway, PrefixLength: prefixLength, Metric: metric}
+			best = routeInfo{InterfaceIndex: ifIndex, Gateway: gateway, Prefix: prefix.Masked(), PrefixLength: prefixLength, Metric: metric}
 		}
 	}
 	if best.InterfaceIndex == 0 {
 		return routeInfo{}, fmt.Errorf("не найден подходящий физический маршрут к %s", target)
 	}
 	return best, nil
+}
+
+func routeMaskString(prefix netip.Prefix) string {
+	if !prefix.IsValid() || !prefix.Addr().Is4() {
+		return ""
+	}
+	return net.IP(net.CIDRMask(prefix.Bits(), 32)).String()
 }
 
 func runRoute(args ...string) error {
@@ -543,7 +552,11 @@ func cleanupTunState(state tunRecoveryState, path string) error {
 	if len(state.BypassRoutes) > 0 {
 		for _, route := range state.BypassRoutes {
 			if route.AddRoute && route.InterfaceIndex > 0 {
-				_ = runRoute("DELETE", route.IP, "MASK", "255.255.255.255", "IF", strconv.Itoa(route.InterfaceIndex))
+				mask := route.Mask
+				if mask == "" {
+					mask = "255.255.255.255" // recovery state written before CIDR-aware bypass support
+				}
+				_ = runRoute("DELETE", route.IP, "MASK", mask, "IF", strconv.Itoa(route.InterfaceIndex))
 			}
 		}
 	} else if state.AddProxyRoute && state.ProxyIP != "" && state.ProxyInterfaceIndex > 0 {
