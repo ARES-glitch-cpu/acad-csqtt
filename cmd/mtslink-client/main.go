@@ -266,7 +266,7 @@ func run() error {
 	if networkProfile == "" {
 		networkProfile = "stable"
 	}
-	fmt.Printf("MTS_NETWORK_PROFILE profile=%s effective_fps=%d aggregate_batch=%d channels=%d\\n",
+	fmt.Printf("MTS_NETWORK_PROFILE profile=%s effective_fps=%d aggregate_batch=%d channels=%d\n",
 		networkProfile, fps, batch, channels)
 
 	mobile.SetLogWriter(logWriter{
