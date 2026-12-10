@@ -333,7 +333,7 @@ func (p *mtsUpstreamPool) healthSummary() string {
 	return strings.Join(parts, " | ")
 }
 
-// isMTSChannelFailure// isMTSChannelFailure deliberately excludes a SOCKS CONNECT rejection returned
+// isMTSChannelFailure deliberately excludes a SOCKS CONNECT rejection returned
 // by the egress server: host-unreachable/refused can describe the destination,
 // not a broken VP8Channel. Only failed local SOCKS handshakes and transport
 // timeouts/closures trip the channel circuit breaker.
@@ -456,7 +456,7 @@ func (c *trackedMTSUDPConn) Close() error {
 	return c.Conn.Close()
 }
 
-// dial distributes// dial distributes new tunnels to the least-loaded healthy VP8Channel. A
+// dial distributes new tunnels to the least-loaded healthy VP8Channel. A
 // short, bounded SOCKS handshake lets a slow/dead runtime fail over to another
 // channel instead of making a browser connection wait through the old
 // per-endpoint 25-second timeout.
@@ -652,6 +652,175 @@ func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, net.Conn,
 		lastErr = errors.New("no upstream SOCKS endpoints")
 	}
 	return nil, nil, fmt.Errorf("all MTS Link VP8Channel UDP endpoints failed: %w", lastErr)
+}
+
+// reportMTSStats sends live byte counters and per-channel SOCKS handshake health.
+func reportMTSStats(ctx context.Context, pool *mtsUpstreamPool) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			fmt.Printf("MTS_STATS active=%d upload=%d download=%d\n",
+				mtsTraffic.active.Load(), mtsTraffic.upload.Load(), mtsTraffic.download.Load())
+			if pool != nil {
+				fmt.Printf("MTS_CHANNELS %s\n", pool.healthSummary())
+			}
+		}
+	}
+}
+
+// withStreamLimit caps simultaneous TCP tunnels across the VP8Channel pool.
+func withStreamLimit(base dialer, maximum int) dialer {
+	if maximum < 1 {
+		maximum = 32
+	}
+	slots := make(chan struct{}, maximum)
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		// Queue excess browser connections instead of rejecting them.
+		// Each VP8Channel has a finite congestion window; the global queue
+		// smooths bursts before they are distributed across the available peers.
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		conn, err := base(ctx, network, address)
+		if err != nil {
+			<-slots
+			return nil, err
+		}
+		return &limitedConn{Conn: conn, release: func() { <-slots }}, nil
+	}
+}
+
+type limitedConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}
+
+func (c *limitedConn) CloseWrite() error {
+	if closer, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return closer.CloseWrite()
+	}
+	return nil
+}
+
+func socks5Dialer(upstream string) dialer {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := (&net.Dialer{Timeout: 25 * time.Second}).DialContext(ctx, "tcp4", upstream)
+		if err != nil {
+			return nil, fmt.Errorf("MTS Link SOCKS5 unavailable: %w", err)
+		}
+		fail := func(err error) (net.Conn, error) {
+			conn.Close()
+			return nil, err
+		}
+		stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		defer stopCancel()
+		deadline := time.Now().Add(25 * time.Second)
+		if value, ok := ctx.Deadline(); ok && value.Before(deadline) {
+			deadline = value
+		}
+		if err := conn.SetDeadline(deadline); err != nil {
+			return fail(err)
+		}
+		if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
+			return fail(fmt.Errorf("MTS Link SOCKS5 greeting: %w", err))
+		}
+		var greeting [2]byte
+		if _, err := io.ReadFull(conn, greeting[:]); err != nil {
+			return fail(fmt.Errorf("MTS Link SOCKS5 greeting reply: %w", err))
+		}
+		if greeting[0] != 5 || greeting[1] != 0 {
+			return fail(errors.New("MTS Link SOCKS5 does not accept unauthenticated local clients"))
+		}
+		host, portText, err := net.SplitHostPort(address)
+		if err != nil || host == "" {
+			return fail(fmt.Errorf("invalid SOCKS5 destination"))
+		}
+		port, err := strconv.Atoi(portText)
+		if err != nil || port < 1 || port > 65535 {
+			return fail(fmt.Errorf("invalid destination port"))
+		}
+		request := []byte{5, 1, 0}
+		if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
+			request = append(request, 1)
+			request = append(request, ip.To4()...)
+		} else if ip := net.ParseIP(host); ip != nil && ip.To16() != nil {
+			request = append(request, 4)
+			request = append(request, ip.To16()...)
+		} else {
+			if len(host) == 0 || len(host) > 255 {
+				return fail(errors.New("invalid destination hostname"))
+			}
+			request = append(request, 3, byte(len(host)))
+			request = append(request, host...)
+		}
+		request = append(request, byte(port>>8), byte(port))
+		if _, err := conn.Write(request); err != nil {
+			return fail(fmt.Errorf("MTS Link SOCKS5 CONNECT: %w", err))
+		}
+		var response [4]byte
+		if _, err := io.ReadFull(conn, response[:]); err != nil {
+			return fail(fmt.Errorf("MTS Link SOCKS5 CONNECT reply: %w", err))
+		}
+		if response[0] != 5 || response[1] != 0 {
+			return fail(fmt.Errorf("MTS Link SOCKS5 CONNECT rejected (code %d)", response[1]))
+		}
+		switch response[3] {
+		case 1:
+			var bound [4]byte
+			if _, err := io.ReadFull(conn, bound[:]); err != nil {
+				return fail(err)
+			}
+		case 4:
+			var bound [16]byte
+			if _, err := io.ReadFull(conn, bound[:]); err != nil {
+				return fail(err)
+			}
+		case 3:
+			var size [1]byte
+			if _, err := io.ReadFull(conn, size[:]); err != nil {
+				return fail(err)
+			}
+			bound := make([]byte, int(size[0]))
+			if _, err := io.ReadFull(conn, bound); err != nil {
+				return fail(err)
+			}
+		default:
+			return fail(errors.New("MTS Link SOCKS5 returned an unknown address type"))
+		}
+		var boundPort [2]byte
+		if _, err := io.ReadFull(conn, boundPort[:]); err != nil {
+			return fail(err)
+		}
+		// A hedged dial may be cancelled while waiting for the SOCKS reply.
+		// Close the pending socket immediately on context cancellation, but
+		// detach the callback before returning a live tunnel connection.
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
+		if !stopCancel() {
+			if err := ctx.Err(); err != nil {
+				return fail(err)
+			}
+			return fail(context.Canceled)
+		}
+		if err := conn.SetDeadline(time.Time{}); err != nil {
+			return fail(err)
+		}
+		return conn, nil
+	}
 }
 
 func socks5UDPAssociate(ctx context.Context, upstream string) (net.Conn, net.Conn, error) {
