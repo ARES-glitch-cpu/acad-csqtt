@@ -884,6 +884,13 @@ func socks5UDPAssociate(ctx context.Context, upstream string) (net.Conn, net.Con
 	if err := control.SetDeadline(time.Time{}); err != nil {
 		return fail(err)
 	}
+	// The UDP relay is accompanied by a TCP control connection that may sit
+	// idle for long periods. TCP keepalives help detect a dead VP8Channel path
+	// so the association manager can rebuild it instead of waiting forever.
+	if tcp, ok := control.(*net.TCPConn); ok {
+		_ = tcp.SetKeepAlive(true)
+		_ = tcp.SetKeepAlivePeriod(15 * time.Second)
+	}
 	udp, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: ip.To4(), Port: port})
 	if err != nil {
 		return fail(fmt.Errorf("MTS Link SOCKS5 UDP relay socket: %w", err))

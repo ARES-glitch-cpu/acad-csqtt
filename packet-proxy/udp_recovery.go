@@ -51,6 +51,12 @@ func serveSOCKSUDP(
 
 	upstreamControl, upstreamRelay, err := factory(parent)
 	if err != nil || upstreamControl == nil || upstreamRelay == nil {
+		if upstreamControl != nil {
+			_ = upstreamControl.Close()
+		}
+		if upstreamRelay != nil {
+			_ = upstreamRelay.Close()
+		}
 		if err == nil {
 			err = fmt.Errorf("upstream UDP association returned an empty connection")
 		}
