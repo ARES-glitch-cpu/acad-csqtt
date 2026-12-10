@@ -83,6 +83,9 @@ func (p MTSLinkProfile) WithICE(mode string) (string, error) {
 // MTSLinkCommand starts the native olcRTC client. All credentials are passed
 // via the private child-process environment, never command-line arguments.
 func MTSLinkCommand(directory string, p Profile, socksPort int) ([]string, []string, error) {
+	// This compatibility helper accepts exactly one local SOCKS endpoint.
+	// Multi-channel profiles must use MTSLinkCommandWithPorts.
+	p.VP8Channels = "1"
 	return MTSLinkCommandWithPorts(directory, p, []int{socksPort})
 }
 
