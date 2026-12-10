@@ -144,3 +144,29 @@ func TestAdaptiveStreamGateQueuesThenReleasesLiveTunnel(t *testing.T) {
 		}
 	}
 }
+
+
+func TestAdaptiveStreamGateDoesNotPunishCallerCancellation(t *testing.T) {
+	gate := newAdaptiveStreamGate(64, "balanced")
+	_, before, _, _ := gate.snapshot()
+	gate.observeDial(5*time.Second, context.Canceled)
+	_, after, _, _ := gate.snapshot()
+	if after != before {
+		t.Fatalf("caller cancellation changed limit: %d -> %d", before, after)
+	}
+	gate.observeDial(5*time.Second, context.DeadlineExceeded)
+	_, after, _, _ = gate.snapshot()
+	if after != before {
+		t.Fatalf("caller deadline changed limit: %d -> %d", before, after)
+	}
+}
+
+func TestAdaptiveStreamGateReducesLimitForSlowSuccessfulHandshake(t *testing.T) {
+	gate := newAdaptiveStreamGate(64, "balanced")
+	_, before, _, _ := gate.snapshot()
+	gate.observeDial(adaptiveSevereDial, nil)
+	_, after, _, _ := gate.snapshot()
+	if after >= before {
+		t.Fatalf("slow successful handshake did not lower admission limit: %d -> %d", before, after)
+	}
+}
