@@ -104,17 +104,9 @@ func runMTSProxyTUNMode(
 		return fmt.Errorf("Windows не зарегистрировала Wintun для MTS Link: %w", err)
 	}
 
-	bypassRoutes := make([]tunBypassRoute, 0, len(bypassIPs))
-	for _, address := range bypassIPs {
-		physical, routeErr := findBestIPv4Route(address)
-		if routeErr != nil {
-			return fmt.Errorf("не удалось определить физический маршрут к корпоративному прокси %s: %w", address, routeErr)
-		}
-		bypassRoutes = append(bypassRoutes, tunBypassRoute{
-			IP: address.String(), Gateway: physical.Gateway,
-			InterfaceIndex: physical.InterfaceIndex,
-			AddRoute:       physical.PrefixLength < 32,
-		})
+	bypassRoutes, err := buildMTSBypassRoutes(bypassIPs)
+	if err != nil {
+		return fmt.Errorf("не удалось подготовить физические маршруты обхода MTS TUN: %w", err)
 	}
 
 	state := tunRecoveryState{
@@ -173,9 +165,13 @@ func runMTSProxyTUNMode(
 		if gateway == "" {
 			gateway = "0.0.0.0"
 		}
-		if err := runRoute("ADD", route.IP, "MASK", "255.255.255.255",
+		mask := route.Mask
+		if mask == "" {
+			mask = "255.255.255.255"
+		}
+		if err := runRoute("ADD", route.IP, "MASK", mask,
 			gateway, "METRIC", "1", "IF", strconv.Itoa(route.InterfaceIndex)); err != nil {
-			return fmt.Errorf("не удалось закрепить корпоративный прокси вне TUN: %w", err)
+			return fmt.Errorf("не удалось закрепить маршрут %s/%s вне TUN: %w", route.IP, mask, err)
 		}
 	}
 
@@ -198,8 +194,9 @@ func runMTSProxyTUNMode(
 	}
 
 	go reportMTSStats(ctx)
-	fmt.Printf("MTS_TUN_READY interface=%s socks=%s dns=%s bypass=%s max_streams=%d\n",
-		iface.Name, socks, strings.Join(dnsServers, ","), strings.Join(bypassIPStrings(bypassIPs), ","), maxStreams)
+	fmt.Printf("MTS_TUN_READY interface=%s socks=%s dns=%s bypass=%s private_bypass=%s max_streams=%d\n",
+		iface.Name, socks, strings.Join(dnsServers, ","), strings.Join(bypassIPStrings(bypassIPs), ","),
+		strings.Join(mtsPrivateBypassPrefixStrings(), ","), maxStreams)
 
 	<-ctx.Done()
 
@@ -213,6 +210,66 @@ func runMTSProxyTUNMode(
 	engineStarted = false
 	fmt.Println("MTS_TUN_STOPPED")
 	return nil
+}
+
+
+// Throne's default TUN policy keeps RFC1918, link-local and multicast traffic
+// outside the tunnel. MTS egress is internet-only, so private LAN destinations
+// must use the physical adapter instead of being sent to the remote SOCKS peer.
+func mtsPrivateBypassPrefixes() []netip.Prefix {
+	return []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+	}
+}
+
+func mtsPrivateBypassPrefixStrings() []string {
+	prefixes := mtsPrivateBypassPrefixes()
+	out := make([]string, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		out = append(out, prefix.String())
+	}
+	return out
+}
+
+func buildMTSBypassRoutes(proxyIPs []netip.Addr) ([]tunBypassRoute, error) {
+	prefixes := make([]netip.Prefix, 0, len(proxyIPs)+len(mtsPrivateBypassPrefixes()))
+	seen := make(map[netip.Prefix]bool)
+	for _, address := range proxyIPs {
+		prefix := netip.PrefixFrom(address, 32).Masked()
+		if !seen[prefix] {
+			seen[prefix] = true
+			prefixes = append(prefixes, prefix)
+		}
+	}
+	for _, prefix := range mtsPrivateBypassPrefixes() {
+		prefix = prefix.Masked()
+		if !seen[prefix] {
+			seen[prefix] = true
+			prefixes = append(prefixes, prefix)
+		}
+	}
+
+	routes := make([]tunBypassRoute, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		physical, err := findBestIPv4Route(prefix.Addr())
+		if err != nil {
+			return nil, fmt.Errorf("не найден физический маршрут для %s: %w", prefix, err)
+		}
+		// Do not duplicate an exact physical route already present before TUN.
+		addRoute := !physical.Prefix.IsValid() || physical.Prefix != prefix
+		routes = append(routes, tunBypassRoute{
+			IP: prefix.Addr().String(),
+			Mask: routeMaskString(prefix),
+			Gateway: physical.Gateway,
+			InterfaceIndex: physical.InterfaceIndex,
+			AddRoute: addRoute,
+		})
+	}
+	return routes, nil
 }
 
 func requireWintunDLL() error {
