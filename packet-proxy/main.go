@@ -171,6 +171,8 @@ const (
 	mtsEndpointCooldown          = 2 * time.Second
 	mtsEndpointMaxCooldown       = 30 * time.Second
 	mtsEndpointRecoverySuccesses = 3
+	mtsEndpointHedgeDelay         = 1500 * time.Millisecond
+	mtsEndpointMaxParallelDials   = 2
 )
 
 type mtsEndpointHealth struct {
@@ -355,28 +357,145 @@ func (c *trackedMTSConn) CloseWrite() error {
 // channel instead of making a browser connection wait through the old
 // per-endpoint 25-second timeout.
 func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	type dialResult struct {
+		index int
+		conn  net.Conn
+		err   error
+	}
+
+	if len(p.endpoints) == 0 {
+		return nil, errors.New("no upstream SOCKS endpoints")
+	}
+
+	// Start with the least-loaded healthy channel. If it is slow, launch one
+	// bounded backup attempt rather than making every browser connection wait
+	// for the full SOCKS deadline. The first successful handshake wins.
+	dialCtx, cancelAll := context.WithCancel(ctx)
+	results := make(chan dialResult, len(p.endpoints))
+	var workers sync.WaitGroup
 	attempted := make(map[int]bool, len(p.endpoints))
+	active := 0
 	var lastErr error
-	for len(attempted) < len(p.endpoints) {
+
+	startAttempt := func() bool {
 		index := p.pickEndpoint(attempted)
 		if index < 0 {
-			break
+			return false
 		}
 		attempted[index] = true
-		attemptCtx, cancel := context.WithTimeout(ctx, mtsEndpointDialTimeout)
-		conn, err := socks5Dialer(p.endpoints[index])(attemptCtx, network, address)
-		cancel()
-		if err == nil {
-			p.markConnected(index)
-			return &trackedMTSConn{Conn: conn, release: func() { p.markReleased(index) }}, nil
+		active++
+		endpoint := p.endpoints[index]
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			attemptCtx, cancel := context.WithTimeout(dialCtx, mtsEndpointDialTimeout)
+			conn, err := socks5Dialer(endpoint)(attemptCtx, network, address)
+			if attemptCtx.Err() != nil {
+				if conn != nil {
+					_ = conn.Close()
+					conn = nil
+				}
+				if err == nil {
+					err = attemptCtx.Err()
+				}
+			}
+			cancel()
+			results <- dialResult{index: index, conn: conn, err: err}
+		}()
+		return true
+	}
+
+	stopAndDrain := func() {
+		cancelAll()
+		// Workers can finish at nearly the same instant. Drain every losing
+		// result so a second successful socket is never leaked.
+		go func() {
+			workers.Wait()
+			close(results)
+			for result := range results {
+				if result.conn != nil {
+					_ = result.conn.Close()
+				}
+			}
+		}()
+	}
+
+	timer := time.NewTimer(mtsEndpointHedgeDelay)
+	defer timer.Stop()
+	timerC := timer.C
+
+	armHedgeTimer := func() {
+		if active >= mtsEndpointMaxParallelDials || len(attempted) >= len(p.endpoints) {
+			timerC = nil
+			return
 		}
-		lastErr = err
-		if isMTSChannelFailure(err) {
-			p.markFailed(index, err)
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
 		}
-		if ctx.Err() != nil {
+		timer.Reset(mtsEndpointHedgeDelay)
+		timerC = timer.C
+	}
+
+	if !startAttempt() {
+		cancelAll()
+		return nil, errors.New("no healthy upstream SOCKS endpoints")
+	}
+
+	for active > 0 {
+		select {
+		case <-ctx.Done():
+			stopAndDrain()
 			return nil, ctx.Err()
+
+		case <-timerC:
+			timerC = nil
+			if active < mtsEndpointMaxParallelDials && len(attempted) < len(p.endpoints) {
+				if startAttempt() {
+					log.Printf("MTS Link SOCKS CONNECT to %s is still pending; probing a backup VP8Channel", address)
+					armHedgeTimer()
+				}
+			}
+
+		case result := <-results:
+			active--
+			if result.err == nil && result.conn != nil {
+				p.markConnected(result.index)
+				stopAndDrain()
+				return &trackedMTSConn{
+					Conn: result.conn,
+					release: func() { p.markReleased(result.index) },
+				}, nil
+			}
+
+			if result.conn != nil {
+				_ = result.conn.Close()
+			}
+			if result.err != nil {
+				lastErr = result.err
+				// Cancellation of a losing hedge is expected and must not
+				// poison that channel's health score.
+				if !errors.Is(result.err, context.Canceled) && isMTSChannelFailure(result.err) {
+					p.markFailed(result.index, result.err)
+				}
+			}
+
+			// A fast rejection/timeout immediately frees a slot for another
+			// channel; otherwise the hedge timer keeps the number of active
+			// handshakes bounded at two.
+			if active < mtsEndpointMaxParallelDials && len(attempted) < len(p.endpoints) {
+				if startAttempt() {
+					armHedgeTimer()
+				}
+			}
 		}
+	}
+
+	cancelAll()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no upstream SOCKS endpoints")
@@ -483,6 +602,8 @@ func socks5Dialer(upstream string) dialer {
 			conn.Close()
 			return nil, err
 		}
+		stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		defer stopCancel()
 		deadline := time.Now().Add(25 * time.Second)
 		if value, ok := ctx.Deadline(); ok && value.Before(deadline) {
 			deadline = value
@@ -559,6 +680,18 @@ func socks5Dialer(upstream string) dialer {
 		var boundPort [2]byte
 		if _, err := io.ReadFull(conn, boundPort[:]); err != nil {
 			return fail(err)
+		}
+		// A hedged dial may be cancelled while waiting for the SOCKS reply.
+		// Close the pending socket immediately on context cancellation, but
+		// detach the callback before returning a live tunnel connection.
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
+		if !stopCancel() {
+			if err := ctx.Err(); err != nil {
+				return fail(err)
+			}
+			return fail(context.Canceled)
 		}
 		if err := conn.SetDeadline(time.Time{}); err != nil {
 			return fail(err)
