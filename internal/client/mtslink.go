@@ -86,6 +86,30 @@ func MTSLinkCommand(directory string, p Profile, socksPort int) ([]string, []str
 	return MTSLinkCommandWithPorts(directory, p, []int{socksPort})
 }
 
+// effectiveMTSVP8Options applies conservative aggregate pacing defaults for
+// weak shared uplinks. The user-entered values remain in profile.json; only
+// the runtime values are bounded. Batch is an aggregate budget shared by the
+// per-channel runtimes in cmd/mtslink-client.
+func effectiveMTSVP8Options(profile string, fps, batch int) (int, int) {
+	switch profile {
+	case "balanced":
+		return min(fps, 30), min(batch, 64)
+	case "performance":
+		return fps, batch
+	default:
+		return min(fps, 24), min(batch, 32)
+	}
+}
+
+func normalizedNetworkProfile(profile string) string {
+	switch profile {
+	case "balanced", "performance":
+		return profile
+	default:
+		return "stable"
+	}
+}
+
 // MTSLinkCommandWithPorts starts one independent VP8Channel Runtime per local SOCKS port.
 func MTSLinkCommandWithPorts(directory string, p Profile, socksPorts []int) ([]string, []string, error) {
 	channelCount, channelErr := parseVP8ChannelCount(p.VP8Channels)
@@ -125,6 +149,8 @@ func MTSLinkCommandWithPorts(directory string, p Profile, socksPorts []int) ([]s
 	if err != nil || batch < 1 || batch > 4096 {
 		return nil, nil, fmt.Errorf("Batch должен быть в диапазоне от 1 до 4096.")
 	}
+	networkProfile := normalizedNetworkProfile(p.NetworkProfile)
+	fps, batch = effectiveMTSVP8Options(networkProfile, fps, batch)
 	exe := "mtslink-client"
 	if runtime.GOOS == "windows" {
 		exe += ".exe"
@@ -158,6 +184,7 @@ func MTSLinkCommandWithPorts(directory string, p Profile, socksPorts []int) ([]s
 		"OLCRTC_BATCH_SIZE="+strconv.Itoa(batch),
 		"OLCRTC_UDP="+udp,
 		"OLCRTC_CHANNELS="+strconv.Itoa(channelCount),
+		"OLCRTC_NETWORK_PROFILE="+networkProfile,
 		"OLCRTC_SOCKS_PORT="+strconv.Itoa(socksPorts[0]),
 		"OLCRTC_SOCKS_PORTS="+strings.Join(portStrings, ","),
 	)
