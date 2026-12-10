@@ -453,7 +453,7 @@ func ipv4InterfaceIndexes() map[string]int {
 	indexByAddress := map[string]int{}
 	interfaces, _ := net.Interfaces()
 	for _, iface := range interfaces {
-		if iface.Name == csqttTunName {
+		if iface.Name == csqttTunName || iface.Name == mtsTunName {
 			continue
 		}
 		addresses, _ := iface.Addrs()
