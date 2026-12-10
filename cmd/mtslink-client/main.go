@@ -262,6 +262,12 @@ func run() error {
 		return err
 	}
 	udpEnabled := os.Getenv("OLCRTC_UDP") != "0"
+	networkProfile := strings.TrimSpace(os.Getenv("OLCRTC_NETWORK_PROFILE"))
+	if networkProfile == "" {
+		networkProfile = "stable"
+	}
+	fmt.Printf("MTS_NETWORK_PROFILE profile=%s effective_fps=%d aggregate_batch=%d channels=%d\\n",
+		networkProfile, fps, batch, channels)
 
 	mobile.SetLogWriter(logWriter{
 		secrets: []string{key, os.Getenv("OLCRTC_PROXY_USER"), os.Getenv("OLCRTC_PROXY_PASSWORD")},
