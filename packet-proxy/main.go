@@ -169,7 +169,7 @@ func parseMTSUpstreams(raw string) ([]string, error) {
 const (
 	mtsEndpointDialTimeout       = 8 * time.Second
 	mtsEndpointCooldown          = 2 * time.Second
-	mtsEndpointMaxCooldown       = 30 * time.Second
+	mtsEndpointMaxCooldown       = 15 * time.Second
 	mtsEndpointRecoverySuccesses = 3
 	mtsEndpointRecoveryProbeDelay = time.Second
 	mtsEndpointRecoveryPenalty   = 8
@@ -303,6 +303,67 @@ func (p *mtsUpstreamPool) reserveEndpoint(excluded map[int]bool) int {
 	p.health[best].pending++
 	p.next = (best + 1) % len(p.endpoints)
 	return best
+}
+
+// reserveEndpointWhenReady waits for the earliest circuit-breaker window
+// instead of failing new SOCKS requests while every channel is cooling down.
+// A recovering endpoint is still limited to one half-open probe at a time.
+func (p *mtsUpstreamPool) reserveEndpointWhenReady(ctx context.Context, excluded map[int]bool) (int, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return -1, err
+		}
+		if index := p.reserveEndpoint(excluded); index >= 0 {
+			return index, nil
+		}
+
+		p.mu.Lock()
+		now := time.Now()
+		found := false
+		wait := time.Duration(0)
+		for index, state := range p.health {
+			if excluded[index] {
+				continue
+			}
+			found = true
+			candidate := time.Duration(0)
+			switch {
+			case state.openUntil.After(now):
+				candidate = time.Until(state.openUntil)
+			case state.failures > 0 && state.pending > 0:
+				// A half-open probe is already in flight. Poll slowly enough
+				// to avoid a spin, then observe its success or next cooldown.
+				candidate = 500 * time.Millisecond
+			default:
+				// No eligible channel should normally reach this branch; a
+				// short recheck handles a concurrent reservation safely.
+				candidate = 250 * time.Millisecond
+			}
+			if wait == 0 || candidate < wait {
+				wait = candidate
+			}
+		}
+		p.mu.Unlock()
+
+		if !found {
+			return -1, nil // every endpoint was already attempted by this request
+		}
+		if wait < 100*time.Millisecond {
+			wait = 100 * time.Millisecond
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return -1, ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 func (p *mtsUpstreamPool) releasePending(index int) {
@@ -634,8 +695,16 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 	active := 0
 	var lastErr error
 
-	startAttempt := func() bool {
+	startAttempt := func(waitForRecovery bool) bool {
 		index := p.reserveEndpoint(attempted)
+		if index < 0 && waitForRecovery && active == 0 {
+			var waitErr error
+			index, waitErr = p.reserveEndpointWhenReady(dialCtx, attempted)
+			if waitErr != nil {
+				lastErr = waitErr
+				return false
+			}
+		}
 		if index < 0 {
 			return false
 		}
@@ -701,7 +770,7 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 		timerC = timer.C
 	}
 
-	if !startAttempt() {
+	if !startAttempt(true) {
 		cancelAll()
 		return nil, errors.New("no healthy upstream SOCKS endpoints")
 	}
@@ -715,7 +784,7 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 		case <-timerC:
 			timerC = nil
 			if active < mtsEndpointMaxParallelDials && len(attempted) < len(p.endpoints) {
-				if startAttempt() {
+				if startAttempt(false) {
 					log.Printf("MTS Link SOCKS CONNECT to %s is still pending; probing a backup VP8Channel", address)
 					armHedgeTimer()
 				}
@@ -755,7 +824,7 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 			// channel; otherwise the hedge timer keeps the number of active
 			// handshakes bounded at two.
 			if active < mtsEndpointMaxParallelDials && len(attempted) < len(p.endpoints) {
-				if startAttempt() {
+				if startAttempt(active == 0) {
 					armHedgeTimer()
 				}
 			}
@@ -778,7 +847,10 @@ func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, net.Conn,
 	attempted := make(map[int]bool, len(p.endpoints))
 	var lastErr error
 	for len(attempted) < len(p.endpoints) {
-		index := p.reserveEndpoint(attempted)
+		index, waitErr := p.reserveEndpointWhenReady(ctx, attempted)
+		if waitErr != nil {
+			return nil, nil, waitErr
+		}
 		if index < 0 {
 			break
 		}

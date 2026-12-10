@@ -60,6 +60,9 @@ func serveSOCKSUDP(
 		if err == nil {
 			err = fmt.Errorf("upstream UDP association returned an empty connection")
 		}
+		if parent.Err() != nil {
+			return
+		}
 		reply(4)
 		log.Printf("MTS Link UDP association could not start: %v", err)
 		return

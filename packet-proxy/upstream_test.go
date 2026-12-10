@@ -393,3 +393,62 @@ func TestMTSConnectAdmissionQueueHonorsContextCancellation(t *testing.T) {
 		t.Fatalf("connect slots after release = %d, want 0", inFlight)
 	}
 }
+
+
+func TestMTSUpstreamPoolWaitsForEarliestCooldown(t *testing.T) {
+	pool := newMTSUpstreamPool([]string{
+		"127.0.0.1:10808",
+		"127.0.0.1:10809",
+	})
+	for i := range pool.endpoints {
+		pool.markFailed(i, errors.New("test channel outage"))
+	}
+	pool.mu.Lock()
+	now := time.Now()
+	pool.health[0].openUntil = now.Add(80 * time.Millisecond)
+	pool.health[1].openUntil = now.Add(300 * time.Millisecond)
+	pool.mu.Unlock()
+
+	started := time.Now()
+	index, err := pool.reserveEndpointWhenReady(context.Background(), nil)
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if index != 0 {
+		t.Fatalf("selected endpoint = %d, want earliest cooldown endpoint 0", index)
+	}
+	if elapsed < 50*time.Millisecond {
+		t.Fatalf("reserved endpoint too early after %s; cooldown should be observed", elapsed)
+	}
+
+	pool.mu.Lock()
+	pending := pool.health[index].pending
+	pool.mu.Unlock()
+	if pending != 1 {
+		t.Fatalf("half-open pending probes = %d, want 1", pending)
+	}
+	pool.releasePending(index)
+}
+
+func TestMTSUpstreamPoolCooldownWaitHonorsCancellation(t *testing.T) {
+	pool := newMTSUpstreamPool([]string{"127.0.0.1:10808"})
+	pool.markFailed(0, errors.New("test channel outage"))
+	pool.mu.Lock()
+	pool.health[0].openUntil = time.Now().Add(time.Second)
+	pool.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	index, err := pool.reserveEndpointWhenReady(ctx, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("reserve error = %v, want context deadline exceeded", err)
+	}
+	if index >= 0 {
+		t.Fatalf("reserved endpoint %d after caller deadline", index)
+	}
+	if elapsed := time.Since(started); elapsed > 300*time.Millisecond {
+		t.Fatalf("cancellation took too long: %s", elapsed)
+	}
+}
