@@ -29,6 +29,57 @@ type mtsUDPAssociationFailure struct {
 // serveSOCKSUDP keeps the client-facing UDP port alive while replacing a
 // failed upstream SOCKS UDP association. DNS/QUIC clients therefore do not
 // need a new SOCKS UDP ASSOCIATE after a temporary VP8Channel relay failure.
+// connectInitialMTSUDPAssociation keeps trying while the SOCKS client still
+// owns its control connection. A temporary outage of every VP8Channel must
+// not turn a recoverable UDP ASSOCIATE into an immediate SOCKS failure.
+func connectInitialMTSUDPAssociation(
+	ctx context.Context,
+	factory udpAssociationFactory,
+) (net.Conn, net.Conn, error) {
+	delay := mtsUDPReconnectInitial
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+
+		control, relay, err := factory(ctx)
+		if err == nil && control != nil && relay != nil {
+			return control, relay, nil
+		}
+		if control != nil {
+			_ = control.Close()
+		}
+		if relay != nil {
+			_ = relay.Close()
+		}
+		if err == nil {
+			err = fmt.Errorf("upstream UDP association returned an empty connection")
+		}
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+
+		log.Printf("MTS Link initial UDP association failed; keeping the SOCKS request open and retrying in %s: %v", delay, err)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return nil, nil, ctx.Err()
+		case <-timer.C:
+		}
+
+		delay *= 2
+		if delay > mtsUDPReconnectMaximum {
+			delay = mtsUDPReconnectMaximum
+		}
+	}
+}
+
 func serveSOCKSUDP(
 	parent context.Context,
 	clientControl net.Conn,
@@ -64,31 +115,16 @@ func serveSOCKSUDP(
 		cancel()
 	}()
 
-	upstreamControl, upstreamRelay, err := factory(ctx)
-	if ctx.Err() != nil {
+	upstreamControl, upstreamRelay, err := connectInitialMTSUDPAssociation(ctx, factory)
+	if err != nil {
+		// The client closed its control socket or the helper is stopping.
+		// Do not send a misleading SOCKS failure after cancellation.
 		if upstreamControl != nil {
 			_ = upstreamControl.Close()
 		}
 		if upstreamRelay != nil {
 			_ = upstreamRelay.Close()
 		}
-		return
-	}
-	if err != nil || upstreamControl == nil || upstreamRelay == nil {
-		if upstreamControl != nil {
-			_ = upstreamControl.Close()
-		}
-		if upstreamRelay != nil {
-			_ = upstreamRelay.Close()
-		}
-		if err == nil {
-			err = fmt.Errorf("upstream UDP association returned an empty connection")
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		reply(4)
-		log.Printf("MTS Link UDP association could not start: %v", err)
 		return
 	}
 
