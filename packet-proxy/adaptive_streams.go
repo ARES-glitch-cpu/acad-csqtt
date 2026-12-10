@@ -124,7 +124,7 @@ func (g *adaptiveStreamGate) observeDial(elapsed time.Duration, err error) {
 	defer g.mu.Unlock()
 
 	transportFailure := isMTSChannelFailure(err)
-	if transportFailure || elapsed >= adaptiveSevereDial {
+	if transportFailure || (err == nil && elapsed >= adaptiveSevereDial) {
 		next := max(g.floor, g.limit/2)
 		if next < g.limit {
 			g.limit = next
