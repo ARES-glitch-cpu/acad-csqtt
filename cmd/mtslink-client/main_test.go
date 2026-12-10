@@ -1,6 +1,7 @@
 package main
 
 import (
+	"time"
 	"reflect"
 	"testing"
 )
@@ -40,5 +41,23 @@ func TestBatchForChannelHandlesInvalidIndicesSafely(t *testing.T) {
 	}
 	if got := batchForChannel(0, 4, 3); got != 1 {
 		t.Fatalf("zero batch produced %d, want 1", got)
+	}
+}
+
+
+func TestChannelStaggerAndRetryDelay(t *testing.T) {
+	want := []time.Duration{0, 350 * time.Millisecond, 700 * time.Millisecond, 1050 * time.Millisecond}
+	for i, expected := range want {
+		index := i + 1
+		if got := channelStagger(index); got != expected {
+			t.Fatalf("channel %d stagger = %s, want %s", index, got, expected)
+		}
+		backoff := 2 * time.Second
+		if got := channelRetryDelay(index, backoff); got != backoff+expected {
+			t.Fatalf("channel %d retry delay = %s, want %s", index, got, backoff+expected)
+		}
+	}
+	if got := channelStagger(0); got != 0 {
+		t.Fatalf("invalid channel index stagger = %s, want 0", got)
 	}
 }
