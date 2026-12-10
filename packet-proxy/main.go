@@ -312,9 +312,15 @@ func (p *mtsUpstreamPool) reserveEndpoint(excluded map[int]bool) int {
 		if state.failures > 0 && state.pending > 0 {
 			continue
 		}
-		score := state.active + state.pending
+		// One additional active/pending tunnel is a much larger penalty
+		// than ordinary RTT variation. Among equally loaded channels, prefer
+		// the one whose recent SOCKS handshake completed faster.
+		score := (state.active + state.pending) * 1000
+		if state.lastConnect > 0 {
+			score += min(int(state.lastConnect/(100*time.Millisecond)), 999)
+		}
 		if state.failures > 0 {
-			score += mtsEndpointRecoveryPenalty
+			score += mtsEndpointRecoveryPenalty * 1000
 		}
 		distance := (i - p.next + len(p.endpoints)) % len(p.endpoints)
 		if score < bestScore || (score == bestScore && distance < bestDistance) {
