@@ -3,6 +3,7 @@
 package main
 
 import (
+	"net/netip"
 	"os"
 	"reflect"
 	"testing"
@@ -62,5 +63,23 @@ func TestSystemProxyRestoreIntegration(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s not restored: %+v != %+v", name, got, want)
 		}
+	}
+}
+
+
+func TestMTSPrivateBypassPrefixesMatchExpectedRanges(t *testing.T) {
+	want := []string{
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"169.254.0.0/16",
+		"224.0.0.0/4",
+	}
+	got := mtsPrivateBypassPrefixStrings()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("private bypass prefixes = %v, want %v", got, want)
+	}
+	if mask := routeMaskString(netip.MustParsePrefix("172.16.0.0/12")); mask != "255.240.0.0" {
+		t.Fatalf("172.16.0.0/12 route mask = %s, want 255.240.0.0", mask)
 	}
 }
