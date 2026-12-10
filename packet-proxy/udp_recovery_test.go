@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync/atomic"
@@ -187,4 +188,79 @@ func TestSOCKSUDPAssociationWaitStopsWhenClientClosesControlSocket(t *testing.T)
 		t.Fatal("UDP association continued waiting after the client closed its control socket")
 	}
 	_ = server.Close()
+}
+
+// A temporary outage during the first UDP ASSOCIATE must not permanently
+// fail the client. The proxy retries until a VP8Channel becomes available.
+func TestSOCKSUDPAssociationRetriesInitialUpstreamFailure(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var calls atomic.Int32
+	serverEnds := make(chan net.Conn, 2)
+	factory := func(context.Context) (net.Conn, net.Conn, error) {
+		if calls.Add(1) == 1 {
+			return nil, nil, errors.New("temporary all-channel outage")
+		}
+		controlClient, controlServer := net.Pipe()
+		relayClient, relayServer := net.Pipe()
+		serverEnds <- controlServer
+		serverEnds <- relayServer
+		go func() { _, _ = io.Copy(io.Discard, controlServer); _ = controlServer.Close() }()
+		return controlClient, relayClient, nil
+	}
+
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr == nil {
+			serveSOCKS(parent, conn, func(context.Context, string, string) (net.Conn, error) {
+				return nil, io.EOF
+			}, factory)
+		}
+	}()
+
+	client, err := net.DialTimeout("tcp4", listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(4 * time.Second))
+	if _, err := client.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var method [2]byte
+	if _, err := io.ReadFull(client, method[:]); err != nil || method != [2]byte{5, 0} {
+		t.Fatalf("SOCKS greeting reply %v: %v", method, err)
+	}
+	if _, err := client.Write([]byte{5, 3, 0, 1, 127, 0, 0, 1, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var bindReply [10]byte
+	if _, err := io.ReadFull(client, bindReply[:]); err != nil {
+		t.Fatalf("UDP ASSOCIATE did not survive the initial outage: %v", err)
+	}
+	if bindReply[0] != 5 || bindReply[1] != 0 {
+		t.Fatalf("UDP ASSOCIATE reply = %v, want success after retry", bindReply)
+	}
+	if localPort := int(bindReply[8])<<8 | int(bindReply[9]); localPort == 0 {
+		t.Fatal("UDP ASSOCIATE returned an empty local relay port")
+	}
+	if got := calls.Load(); got < 2 {
+		t.Fatalf("factory calls = %d, want retry after the first failure", got)
+	}
+	_ = client.Close()
+	for i := 0; i < 2; i++ {
+		select {
+		case conn := <-serverEnds:
+			_ = conn.Close()
+		case <-time.After(time.Second):
+			t.Fatal("upstream test connection was not created")
+		}
+	}
 }
