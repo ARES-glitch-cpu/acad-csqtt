@@ -131,7 +131,6 @@ func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSoc
 	if err != nil {
 		return err
 	}
-	mtsNetworkProfile = profile
 	pool := newMTSUpstreamPool(upstreams)
 	streamGate := newAdaptiveStreamGate(maxStreams, profile)
 	baseDial := withAdaptiveStreamGate(pool.dial, streamGate)
@@ -178,8 +177,6 @@ func parseMTSUpstreams(raw string) ([]string, error) {
 	}
 	return endpoints, nil
 }
-
-var mtsNetworkProfile = "stable"
 
 func validMTSNetworkProfile(profile string) bool {
 	switch profile {
