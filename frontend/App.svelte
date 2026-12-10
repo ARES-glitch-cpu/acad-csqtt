@@ -16,7 +16,7 @@
  let action=false;
  let error='';
  let saveMessage='';
- let state:State={status:'offline',message:'Готов к подключению',active:0,upload:0,download:0,ip:'',ready:false,logs:[],revision:0,update:null,updateChecking:false,updateMessage:''};
+ let state:State={status:'offline',message:'Готов к подключению',active:0,upload:0,download:0,uploadKbps:0,downloadKbps:0,streamsActive:0,streamsLimit:0,streamsCeiling:0,streamsWaiting:0,ip:'',ready:false,logs:[],revision:0,update:null,updateChecking:false,updateMessage:''};
  let modal:Update|null=null;
  let dismissed='';
  
@@ -33,6 +33,7 @@
  $: if(state.update&&state.update.version!==dismissed)modal=state.update;
 
  const mb=(value:number)=>(value/1048576).toLocaleString('ru-RU',{maximumFractionDigits:2,minimumFractionDigits:2});
+ const kbps=(value:number)=>value.toLocaleString('ru-RU',{maximumFractionDigits:1});
  function accept(next:State){
   state=next;
   if(page==='logs'&&logBox&&logBox.scrollHeight-logBox.scrollTop-logBox.clientHeight<70)
@@ -179,6 +180,16 @@
       <div><span>SOCKS5</span><code>127.0.0.1:{profile.socks_port}</code></div>
       <div><span>HTTP</span><code>127.0.0.1:{profile.http_port}</code></div>
      </div>
+     <div class="local-endpoints">
+      <div><span>Отдача сейчас</span><code>{kbps(state.uploadKbps)} кбит/с</code></div>
+      <div><span>Загрузка сейчас</span><code>{kbps(state.downloadKbps)} кбит/с</code></div>
+     </div>
+     {#if state.streamsLimit>0}
+      <div class="local-endpoints">
+       <div><span>TCP-потоки</span><code>{state.streamsActive}/{state.streamsLimit} · max {state.streamsCeiling}</code></div>
+       <div><span>В очереди</span><code>{state.streamsWaiting}</code></div>
+      </div>
+     {/if}
      <button class="btn full" disabled={!state.ready||state.status==='checking'} on:click={()=>void backend().CheckInternet()}><Icon name="refresh" size={16}/>Проверить интернет</button>
      <button class="text-button" on:click={()=>page='settings'}>Настройки подключения<Icon name="arrow" size={14}/></button>
      <p class="session-note">{profile.tun==='1'?'Встроенный TUN направляет системный трафик через локальный SOCKS5 MTS Link. Корпоративный прокси olcRTC закреплён вне TUN.':'Системный прокси направляет HTTP/HTTPS-приложения Windows через локальный HTTP-прокси.'}</p>
