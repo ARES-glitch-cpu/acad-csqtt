@@ -46,7 +46,7 @@ jobs:
         run: |
           $module = go list -m -json github.com/openlibrecommunity/olcrtc | ConvertFrom-Json
           Write-Host "olcRTC replacement: $($module.Replace.Path) $($module.Replace.Version)"
-          if ($module.Replace.Path -ne "github.com/ARES-glitch-cpu/olcrtc" -or $module.Replace.Version -ne "v0.0.0-20261210140751-033e21c83617") {
+          if ($module.Replace.Path -ne "github.com/ARES-glitch-cpu/olcrtc" -or $module.Replace.Version -ne "v0.0.0-20261210143151-c861e1fc8841") {
             throw "Build is not using the HTTP CONNECT olcRTC fork revision."
           }
       - name: Verify local Pion ICE HTTP CONNECT module
