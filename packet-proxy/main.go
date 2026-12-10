@@ -671,6 +671,16 @@ func serveSOCKS(parent context.Context, client net.Conn, dial dialer, udpFactory
 	var portBytes [2]byte
 	if _, err := io.ReadFull(client, portBytes[:]); err != nil { return }
 	port := int(binary.BigEndian.Uint16(portBytes[:]))
+	// The MTS Link server egress currently dials tcp4 only. Reject IPv6 literals
+	// locally and immediately so browsers can fall back to their IPv4 address
+	// without queueing an unsupported stream on the VP8Channel connection pool.
+	if req[1] == 1 {
+		if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+			log.Printf("MTS Link IPv6 CONNECT rejected (IPv4-only egress): %s:%d", host, port)
+			reply(4) // Host unreachable; IPv6 is intentionally fail-closed inside TUN.
+			return
+		}
+	}
 	switch req[1] {
 	case 1:
 		ctx, cancel := context.WithTimeout(parent, 25*time.Second)
