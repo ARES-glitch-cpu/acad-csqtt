@@ -236,31 +236,50 @@ func mtsPrivateBypassPrefixStrings() []string {
 }
 
 func buildMTSBypassRoutes(proxyIPs []netip.Addr) ([]tunBypassRoute, error) {
-	prefixes := make([]netip.Prefix, 0, len(proxyIPs)+len(mtsPrivateBypassPrefixes()))
+	routes := make([]tunBypassRoute, 0, len(proxyIPs)+len(mtsPrivateBypassPrefixes()))
 	seen := make(map[netip.Prefix]bool)
+
+	// Exact proxy /32 routes retain the route Windows already uses to reach
+	// the corporate proxy, including a more-specific LAN gateway route.
 	for _, address := range proxyIPs {
 		prefix := netip.PrefixFrom(address, 32).Masked()
-		if !seen[prefix] {
-			seen[prefix] = true
-			prefixes = append(prefixes, prefix)
+		if seen[prefix] {
+			continue
 		}
-	}
-	for _, prefix := range mtsPrivateBypassPrefixes() {
-		prefix = prefix.Masked()
-		if !seen[prefix] {
-			seen[prefix] = true
-			prefixes = append(prefixes, prefix)
+		seen[prefix] = true
+		physical, err := findBestIPv4Route(address)
+		if err != nil {
+			return nil, fmt.Errorf("не найден физический маршрут к корпоративному прокси %s: %w", address, err)
 		}
+		routes = append(routes, tunBypassRoute{
+			IP: prefix.Addr().String(),
+			Mask: routeMaskString(prefix),
+			Gateway: physical.Gateway,
+			InterfaceIndex: physical.InterfaceIndex,
+			AddRoute: physical.PrefixLength < 32,
+		})
 	}
 
-	routes := make([]tunBypassRoute, 0, len(prefixes))
-	for _, prefix := range prefixes {
+	// For broad private ranges, use an exact physical route if one already
+	// exists. Otherwise install the range through the physical default gateway.
+	// More-specific LAN routes remain preferred by Windows over this fallback.
+	for _, prefix := range mtsPrivateBypassPrefixes() {
+		prefix = prefix.Masked()
+		if seen[prefix] {
+			continue
+		}
+		seen[prefix] = true
 		physical, err := findBestIPv4Route(prefix.Addr())
 		if err != nil {
 			return nil, fmt.Errorf("не найден физический маршрут для %s: %w", prefix, err)
 		}
-		// Do not duplicate an exact physical route already present before TUN.
-		addRoute := !physical.Prefix.IsValid() || physical.Prefix != prefix
+		addRoute := physical.Prefix != prefix
+		if addRoute {
+			physical, err = findDefaultIPv4Route()
+			if err != nil {
+				return nil, fmt.Errorf("не найден физический default route для обхода %s: %w", prefix, err)
+			}
+		}
 		routes = append(routes, tunBypassRoute{
 			IP: prefix.Addr().String(),
 			Mask: routeMaskString(prefix),
