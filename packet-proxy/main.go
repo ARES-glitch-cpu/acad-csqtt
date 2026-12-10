@@ -781,6 +781,12 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 
 	if !startAttempt(true) {
 		cancelAll()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
 		return nil, errors.New("no healthy upstream SOCKS endpoints")
 	}
 
