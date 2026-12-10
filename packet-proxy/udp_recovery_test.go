@@ -136,3 +136,55 @@ func TestSOCKSUDPAssociationRecoversWithoutChangingLocalPort(t *testing.T) {
 	// association, proving that the application does not need to re-associate.
 	sendAndExpect("after-recovery")
 }
+
+
+func TestSOCKSUDPAssociationWaitStopsWhenClientClosesControlSocket(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	client, err := net.DialTimeout("tcp4", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parent, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	factoryStarted := make(chan struct{})
+	finished := make(chan struct{})
+	factory := func(ctx context.Context) (net.Conn, net.Conn, error) {
+		close(factoryStarted)
+		<-ctx.Done()
+		return nil, nil, ctx.Err()
+	}
+	go func() {
+		defer close(finished)
+		serveSOCKSUDP(parent, server, "127.0.0.1", 0, factory, func(byte) {
+			// A closed application control socket should cancel the pending
+			// association, not attempt to send a SOCKS failure reply.
+		})
+	}()
+
+	select {
+	case <-factoryStarted:
+	case <-time.After(time.Second):
+		_ = server.Close()
+		t.Fatal("UDP association factory did not start")
+	}
+	_ = client.Close()
+
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		_ = server.Close()
+		t.Fatal("UDP association continued waiting after the client closed its control socket")
+	}
+	_ = server.Close()
+}
