@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"io"
+	"net"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -193,12 +195,19 @@ func runMTSProxyTUNMode(
 		}
 	}
 
-	go reportMTSStats(ctx)
+	go reportMTSStats(ctx, pool)
 	fmt.Printf("MTS_TUN_READY interface=%s socks=%s dns=%s bypass=%s private_bypass=%s max_streams=%d\n",
 		iface.Name, socks, strings.Join(dnsServers, ","), strings.Join(bypassIPStrings(bypassIPs), ","),
 		strings.Join(mtsPrivateBypassPrefixStrings(), ","), maxStreams)
 
-	<-ctx.Done()
+	watchdogErr := make(chan error, 1)
+	go watchMTSLocalServices(ctx, iface.Name, socks, watchdogErr)
+	select {
+	case <-ctx.Done():
+	case watchdogFailure := <-watchdogErr:
+		cancel()
+		return fmt.Errorf("MTS TUN watchdog: %w", watchdogFailure)
+	}
 
 	// Remove routes and reset the adapter while it is still present. Then stop
 	// the userspace stack, which closes the Wintun device.
@@ -396,6 +405,66 @@ func recoverMtsTunStateOnlyIfOrphaned() error {
 	}
 	if state.HelperPID != 0 && processIsRunning(state.HelperPID) {
 		return errors.New("обнаружен другой активный MTS TUN-сеанс")
+	}
+	return nil
+}
+
+
+// watchMTSLocalServices is a fail-safe watchdog, not an internet reachability
+// probe: it checks that the Wintun adapter still exists and that the local
+// SOCKS listener is accepting SOCKS5 handshakes. Three consecutive local
+// failures stop this helper so the deferred route cleanup can restore Windows
+// networking instead of leaving a broken default route in place.
+func watchMTSLocalServices(ctx context.Context, interfaceName, socks string, failures chan<- error) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	consecutiveFailures := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := net.InterfaceByName(interfaceName); err != nil {
+				select {
+				case failures <- fmt.Errorf("Wintun interface %q disappeared: %w", interfaceName, err):
+				default:
+				}
+				return
+			}
+			if err := probeMTSLocalSOCKS(socks); err != nil {
+				consecutiveFailures++
+				if consecutiveFailures >= 3 {
+					select {
+					case failures <- fmt.Errorf("local SOCKS listener failed %d consecutive health checks: %w", consecutiveFailures, err):
+					default:
+					}
+					return
+				}
+				continue
+			}
+			consecutiveFailures = 0
+		}
+	}
+}
+
+func probeMTSLocalSOCKS(address string) error {
+	conn, err := net.DialTimeout("tcp4", address, 750*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(750 * time.Millisecond)); err != nil {
+		return err
+	}
+	if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
+		return err
+	}
+	var reply [2]byte
+	if _, err := io.ReadFull(conn, reply[:]); err != nil {
+		return err
+	}
+	if reply != [2]byte{5, 0} {
+		return fmt.Errorf("unexpected SOCKS5 greeting reply %v", reply)
 	}
 	return nil
 }

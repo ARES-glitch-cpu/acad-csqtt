@@ -231,7 +231,7 @@ func TestSOCKSUDPAssociationRelaysThroughUpstreamMTSLink(t *testing.T) {
 		if acceptErr == nil {
 			serveSOCKS(parent, conn, func(context.Context, string, string) (net.Conn, error) {
 				return nil, errors.New("TCP CONNECT is not part of this test")
-			}, func(ctx context.Context) (net.Conn, *net.UDPConn, error) {
+			}, func(ctx context.Context) (net.Conn, net.Conn, error) {
 				return socks5UDPAssociate(ctx, upstreamTCP.Addr().String())
 			})
 		}

@@ -24,7 +24,7 @@ import (
 )
 
 type dialer func(context.Context, string, string) (net.Conn, error)
-type udpAssociationFactory func(context.Context) (net.Conn, *net.UDPConn, error)
+type udpAssociationFactory func(context.Context) (net.Conn, net.Conn, error)
 
 var bypassUpdates = make(chan netip.Addr, 128)
 
@@ -137,7 +137,7 @@ func runMTSProxyMode(ctx context.Context, cancel context.CancelFunc, upstreamSoc
 	if err != nil {
 		return err
 	}
-	go reportMTSStats(ctx)
+	go reportMTSStats(ctx, pool)
 	<-ctx.Done()
 	return nil
 }
@@ -176,10 +176,11 @@ const (
 )
 
 type mtsEndpointHealth struct {
-	active    int
-	failures  int
-	successes int
-	openUntil time.Time
+	active      int
+	failures    int
+	successes   int
+	openUntil   time.Time
+	lastConnect time.Duration
 }
 
 type mtsUpstreamPool struct {
@@ -240,6 +241,10 @@ func (p *mtsUpstreamPool) pickEndpoint(excluded map[int]bool) int {
 }
 
 func (p *mtsUpstreamPool) markConnected(index int) {
+	p.markConnectedLatency(index, 0)
+}
+
+func (p *mtsUpstreamPool) markConnectedLatency(index int, elapsed time.Duration) {
 	p.mu.Lock()
 	if index < 0 || index >= len(p.health) {
 		p.mu.Unlock()
@@ -248,6 +253,9 @@ func (p *mtsUpstreamPool) markConnected(index int) {
 	state := &p.health[index]
 	state.active++
 	state.openUntil = time.Time{}
+	if elapsed > 0 {
+		state.lastConnect = elapsed
+	}
 	recovered := false
 	if state.failures > 0 {
 		state.successes++
@@ -275,6 +283,10 @@ func (p *mtsUpstreamPool) markReleased(index int) {
 }
 
 func (p *mtsUpstreamPool) markFailed(index int, cause error) {
+	p.markFailedLatency(index, cause, 0)
+}
+
+func (p *mtsUpstreamPool) markFailedLatency(index int, cause error, elapsed time.Duration) {
 	p.mu.Lock()
 	if index < 0 || index >= len(p.health) {
 		p.mu.Unlock()
@@ -283,6 +295,9 @@ func (p *mtsUpstreamPool) markFailed(index int, cause error) {
 	state := &p.health[index]
 	state.failures++
 	state.successes = 0
+	if elapsed > 0 {
+		state.lastConnect = elapsed
+	}
 	shift := state.failures - 1
 	if shift > 4 {
 		shift = 4
@@ -298,7 +313,27 @@ func (p *mtsUpstreamPool) markFailed(index int, cause error) {
 		index+1, cooldown, failures, cause)
 }
 
-// isMTSChannelFailure deliberately excludes a SOCKS CONNECT rejection returned
+func (p *mtsUpstreamPool) healthSummary() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	parts := make([]string, 0, len(p.health))
+	for index, state := range p.health {
+		status := "ready"
+		remaining := time.Duration(0)
+		if state.openUntil.After(now) {
+			status = "cooldown"
+			remaining = time.Until(state.openUntil).Round(10 * time.Millisecond)
+		} else if state.failures > 0 {
+			status = "recovering"
+		}
+		parts = append(parts, fmt.Sprintf("ch%d=%s active=%d connect_ms=%d failures=%d cooldown_ms=%d",
+			index+1, status, state.active, state.lastConnect.Milliseconds(), state.failures, remaining.Milliseconds()))
+	}
+	return strings.Join(parts, " | ")
+}
+
+// isMTSChannelFailure// isMTSChannelFailure deliberately excludes a SOCKS CONNECT rejection returned
 // by the egress server: host-unreachable/refused can describe the destination,
 // not a broken VP8Channel. Only failed local SOCKS handshakes and transport
 // timeouts/closures trip the channel circuit breaker.
@@ -335,13 +370,44 @@ func isMTSChannelFailure(err error) bool {
 
 type trackedMTSConn struct {
 	net.Conn
-	once    sync.Once
-	release func()
+	once        sync.Once
+	failureOnce sync.Once
+	release     func()
+	onFailure   func(error)
+	closed      atomic.Bool
+}
+
+func (c *trackedMTSConn) reportFailure(err error) {
+	if err == nil || c.onFailure == nil || c.closed.Load() {
+		return
+	}
+	c.failureOnce.Do(func() { c.onFailure(err) })
+}
+
+func (c *trackedMTSConn) Read(buffer []byte) (int, error) {
+	n, err := c.Conn.Read(buffer)
+	if err != nil {
+		c.reportFailure(err)
+	}
+	return n, err
+}
+
+func (c *trackedMTSConn) Write(buffer []byte) (int, error) {
+	n, err := c.Conn.Write(buffer)
+	if err != nil {
+		c.reportFailure(err)
+	}
+	return n, err
 }
 
 func (c *trackedMTSConn) Close() error {
+	c.closed.Store(true)
 	err := c.Conn.Close()
-	c.once.Do(c.release)
+	c.once.Do(func() {
+		if c.release != nil {
+			c.release()
+		}
+	})
 	return err
 }
 
@@ -352,15 +418,54 @@ func (c *trackedMTSConn) CloseWrite() error {
 	return nil
 }
 
-// dial distributes new tunnels to the least-loaded healthy VP8Channel. A
+// trackedMTSUDPConn attributes failures of an established UDP relay to the
+// VP8Channel that owns it. Closing it during ordinary recovery is not a
+// channel failure.
+type trackedMTSUDPConn struct {
+	net.Conn
+	failureOnce sync.Once
+	onFailure   func(error)
+	closed      atomic.Bool
+}
+
+func (c *trackedMTSUDPConn) reportFailure(err error) {
+	if err == nil || c.onFailure == nil || c.closed.Load() {
+		return
+	}
+	c.failureOnce.Do(func() { c.onFailure(err) })
+}
+
+func (c *trackedMTSUDPConn) Read(buffer []byte) (int, error) {
+	n, err := c.Conn.Read(buffer)
+	if err != nil {
+		c.reportFailure(err)
+	}
+	return n, err
+}
+
+func (c *trackedMTSUDPConn) Write(buffer []byte) (int, error) {
+	n, err := c.Conn.Write(buffer)
+	if err != nil {
+		c.reportFailure(err)
+	}
+	return n, err
+}
+
+func (c *trackedMTSUDPConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+// dial distributes// dial distributes new tunnels to the least-loaded healthy VP8Channel. A
 // short, bounded SOCKS handshake lets a slow/dead runtime fail over to another
 // channel instead of making a browser connection wait through the old
 // per-endpoint 25-second timeout.
 func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (net.Conn, error) {
 	type dialResult struct {
-		index int
-		conn  net.Conn
-		err   error
+		index   int
+		conn    net.Conn
+		err     error
+		elapsed time.Duration
 	}
 
 	if len(p.endpoints) == 0 {
@@ -385,6 +490,7 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 		attempted[index] = true
 		active++
 		endpoint := p.endpoints[index]
+		attemptStarted := time.Now()
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -400,7 +506,7 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 				}
 			}
 			cancel()
-			results <- dialResult{index: index, conn: conn, err: err}
+			results <- dialResult{index: index, conn: conn, err: err, elapsed: time.Since(attemptStarted)}
 		}()
 		return true
 	}
@@ -462,7 +568,7 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 		case result := <-results:
 			active--
 			if result.err == nil && result.conn != nil {
-				p.markConnected(result.index)
+				p.markConnectedLatency(result.index, result.elapsed)
 				stopAndDrain()
 				return &trackedMTSConn{
 					Conn: result.conn,
@@ -478,7 +584,7 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 				// Cancellation of a losing hedge is expected and must not
 				// poison that channel's health score.
 				if !errors.Is(result.err, context.Canceled) && isMTSChannelFailure(result.err) {
-					p.markFailed(result.index, result.err)
+					p.markFailedLatency(result.index, result.err, result.elapsed)
 				}
 			}
 
@@ -503,8 +609,9 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 	return nil, fmt.Errorf("all MTS Link VP8Channel endpoints failed: %w", lastErr)
 }
 
-// Each UDP association remains pinned to one VP8Channel for its lifetime.
-func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, *net.UDPConn, error) {
+// Each UDP association is pinned to one VP8Channel. Established relay errors
+// are attributed to that channel so the pool can cool it down before retrying.
+func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, net.Conn, error) {
 	attempted := make(map[int]bool, len(p.endpoints))
 	var lastErr error
 	for len(attempted) < len(p.endpoints) {
@@ -513,16 +620,29 @@ func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, *net.UDPC
 			break
 		}
 		attempted[index] = true
+		attemptStarted := time.Now()
 		attemptCtx, cancel := context.WithTimeout(ctx, mtsEndpointDialTimeout)
 		control, udp, err := socks5UDPAssociate(attemptCtx, p.endpoints[index])
 		cancel()
+		elapsed := time.Since(attemptStarted)
 		if err == nil {
-			p.markConnected(index)
-			return &trackedMTSConn{Conn: control, release: func() { p.markReleased(index) }}, udp, nil
+			p.markConnectedLatency(index, elapsed)
+			fail := func(cause error) {
+				if isMTSChannelFailure(cause) {
+					p.markFailed(index, cause)
+				}
+			}
+			trackedControl := &trackedMTSConn{
+				Conn: control,
+				release: func() { p.markReleased(index) },
+				onFailure: fail,
+			}
+			trackedRelay := &trackedMTSUDPConn{Conn: udp, onFailure: fail}
+			return trackedControl, trackedRelay, nil
 		}
 		lastErr = err
 		if isMTSChannelFailure(err) {
-			p.markFailed(index, err)
+			p.markFailedLatency(index, err, elapsed)
 		}
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
@@ -534,173 +654,7 @@ func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, *net.UDPC
 	return nil, nil, fmt.Errorf("all MTS Link VP8Channel UDP endpoints failed: %w", lastErr)
 }
 
-// reportMTSStats sends live counters to the desktop window once per second.
-func reportMTSStats(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			fmt.Printf("MTS_STATS active=%d upload=%d download=%d\n",
-				mtsTraffic.active.Load(), mtsTraffic.upload.Load(), mtsTraffic.download.Load())
-		}
-	}
-}
-
-// withStreamLimit caps simultaneous TCP tunnels across the VP8Channel pool.
-func withStreamLimit(base dialer, maximum int) dialer {
-	if maximum < 1 {
-		maximum = 32
-	}
-	slots := make(chan struct{}, maximum)
-	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		// Queue excess browser connections instead of rejecting them.
-		// Each VP8Channel has a finite congestion window; the global queue
-		// smooths bursts before they are distributed across the available peers.
-		select {
-		case slots <- struct{}{}:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		conn, err := base(ctx, network, address)
-		if err != nil {
-			<-slots
-			return nil, err
-		}
-		return &limitedConn{Conn: conn, release: func() { <-slots }}, nil
-	}
-}
-
-type limitedConn struct {
-	net.Conn
-	once    sync.Once
-	release func()
-}
-
-func (c *limitedConn) Close() error {
-	err := c.Conn.Close()
-	c.once.Do(c.release)
-	return err
-}
-
-func (c *limitedConn) CloseWrite() error {
-	if closer, ok := c.Conn.(interface{ CloseWrite() error }); ok {
-		return closer.CloseWrite()
-	}
-	return nil
-}
-
-func socks5Dialer(upstream string) dialer {
-	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := (&net.Dialer{Timeout: 25 * time.Second}).DialContext(ctx, "tcp4", upstream)
-		if err != nil {
-			return nil, fmt.Errorf("MTS Link SOCKS5 unavailable: %w", err)
-		}
-		fail := func(err error) (net.Conn, error) {
-			conn.Close()
-			return nil, err
-		}
-		stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
-		defer stopCancel()
-		deadline := time.Now().Add(25 * time.Second)
-		if value, ok := ctx.Deadline(); ok && value.Before(deadline) {
-			deadline = value
-		}
-		if err := conn.SetDeadline(deadline); err != nil {
-			return fail(err)
-		}
-		if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
-			return fail(fmt.Errorf("MTS Link SOCKS5 greeting: %w", err))
-		}
-		var greeting [2]byte
-		if _, err := io.ReadFull(conn, greeting[:]); err != nil {
-			return fail(fmt.Errorf("MTS Link SOCKS5 greeting reply: %w", err))
-		}
-		if greeting[0] != 5 || greeting[1] != 0 {
-			return fail(errors.New("MTS Link SOCKS5 does not accept unauthenticated local clients"))
-		}
-		host, portText, err := net.SplitHostPort(address)
-		if err != nil || host == "" {
-			return fail(fmt.Errorf("invalid SOCKS5 destination"))
-		}
-		port, err := strconv.Atoi(portText)
-		if err != nil || port < 1 || port > 65535 {
-			return fail(fmt.Errorf("invalid destination port"))
-		}
-		request := []byte{5, 1, 0}
-		if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
-			request = append(request, 1)
-			request = append(request, ip.To4()...)
-		} else if ip := net.ParseIP(host); ip != nil && ip.To16() != nil {
-			request = append(request, 4)
-			request = append(request, ip.To16()...)
-		} else {
-			if len(host) == 0 || len(host) > 255 {
-				return fail(errors.New("invalid destination hostname"))
-			}
-			request = append(request, 3, byte(len(host)))
-			request = append(request, host...)
-		}
-		request = append(request, byte(port>>8), byte(port))
-		if _, err := conn.Write(request); err != nil {
-			return fail(fmt.Errorf("MTS Link SOCKS5 CONNECT: %w", err))
-		}
-		var response [4]byte
-		if _, err := io.ReadFull(conn, response[:]); err != nil {
-			return fail(fmt.Errorf("MTS Link SOCKS5 CONNECT reply: %w", err))
-		}
-		if response[0] != 5 || response[1] != 0 {
-			return fail(fmt.Errorf("MTS Link SOCKS5 CONNECT rejected (code %d)", response[1]))
-		}
-		switch response[3] {
-		case 1:
-			var bound [4]byte
-			if _, err := io.ReadFull(conn, bound[:]); err != nil {
-				return fail(err)
-			}
-		case 4:
-			var bound [16]byte
-			if _, err := io.ReadFull(conn, bound[:]); err != nil {
-				return fail(err)
-			}
-		case 3:
-			var size [1]byte
-			if _, err := io.ReadFull(conn, size[:]); err != nil {
-				return fail(err)
-			}
-			bound := make([]byte, int(size[0]))
-			if _, err := io.ReadFull(conn, bound); err != nil {
-				return fail(err)
-			}
-		default:
-			return fail(errors.New("MTS Link SOCKS5 returned an unknown address type"))
-		}
-		var boundPort [2]byte
-		if _, err := io.ReadFull(conn, boundPort[:]); err != nil {
-			return fail(err)
-		}
-		// A hedged dial may be cancelled while waiting for the SOCKS reply.
-		// Close the pending socket immediately on context cancellation, but
-		// detach the callback before returning a live tunnel connection.
-		if err := ctx.Err(); err != nil {
-			return fail(err)
-		}
-		if !stopCancel() {
-			if err := ctx.Err(); err != nil {
-				return fail(err)
-			}
-			return fail(context.Canceled)
-		}
-		if err := conn.SetDeadline(time.Time{}); err != nil {
-			return fail(err)
-		}
-		return conn, nil
-	}
-}
-
-func socks5UDPAssociate(ctx context.Context, upstream string) (net.Conn, *net.UDPConn, error) {
+func socks5UDPAssociate(ctx context.Context, upstream string) (net.Conn, net.Conn, error) {
 	control, err := (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp4", upstream)
 	if err != nil {
 		return nil, nil, fmt.Errorf("MTS Link SOCKS5 UDP control connect: %w", err)
@@ -1041,120 +995,6 @@ func serveSOCKS(parent context.Context, client net.Conn, dial dialer, udpFactory
 		reply(7) // BIND is not supported.
 	}
 }
-
-func serveSOCKSUDP(parent context.Context, control net.Conn, requestedHost string, requestedPort int, factory udpAssociationFactory, reply func(byte)) {
-	remoteTCP, ok := control.RemoteAddr().(*net.TCPAddr)
-	if !ok || remoteTCP.IP == nil {
-		reply(1)
-		return
-	}
-	localRelay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		reply(1)
-		return
-	}
-	upstreamControl, upstreamRelay, err := factory(parent)
-	if err != nil {
-		localRelay.Close()
-		reply(4)
-		log.Printf("MTS Link UDP association failed: %v", err)
-		return
-	}
-	defer localRelay.Close()
-	defer upstreamControl.Close()
-	defer upstreamRelay.Close()
-	bound, ok := localRelay.LocalAddr().(*net.UDPAddr)
-	if !ok || bound.Port < 1 || bound.Port > 65535 {
-		reply(1)
-		return
-	}
-	// UDP ASSOCIATE must return the actual loopback relay port, not port zero.
-	if _, err := control.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, byte(bound.Port >> 8), byte(bound.Port)}); err != nil {
-		return
-	}
-	mtsTraffic.active.Add(1)
-	defer mtsTraffic.active.Add(-1)
-
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
-	var peerMu sync.RWMutex
-	var lastPeer *net.UDPAddr
-	go func() {
-		var one [1]byte
-		_, _ = control.Read(one[:])
-		cancel()
-	}()
-	go func() {
-		buf := make([]byte, 65535)
-		for {
-			n, source, readErr := localRelay.ReadFromUDP(buf)
-			if readErr != nil {
-				cancel()
-				return
-			}
-			if !source.IP.Equal(remoteTCP.IP) {
-				continue
-			}
-			if requestedPort != 0 && source.Port != requestedPort {
-				continue
-			}
-			if requestedHost != "" {
-				requestedIP := net.ParseIP(requestedHost)
-				if requestedIP != nil && !requestedIP.IsUnspecified() && !requestedIP.Equal(source.IP) {
-					continue
-				}
-			}
-			peerMu.Lock()
-			copyAddr := *source
-			copyAddr.IP = append(net.IP(nil), source.IP...)
-			lastPeer = &copyAddr
-			peerMu.Unlock()
-
-			// The MTS Link egress is IPv4-only. Answer DNS AAAA queries with
-			// NOERROR/NODATA locally so Windows and applications choose the
-			// corresponding A record instead of repeatedly attempting IPv6.
-			if response, handled := ipv4OnlyDNSNoData(buf[:n]); handled {
-				if _, writeErr := localRelay.WriteToUDP(response, source); writeErr != nil {
-					cancel()
-					return
-				} else {
-					mtsTraffic.download.Add(uint64(len(response)))
-				}
-				continue
-			}
-			if written, writeErr := upstreamRelay.Write(buf[:n]); writeErr != nil {
-				log.Printf("MTS Link UDP relay send failed: %v", writeErr)
-				cancel()
-				return
-			} else if written > 0 {
-				mtsTraffic.upload.Add(uint64(written))
-			}
-		}
-	}()
-	go func() {
-		buf := make([]byte, 65535)
-		for {
-			n, readErr := upstreamRelay.Read(buf)
-			if readErr != nil {
-				cancel()
-				return
-			}
-			peerMu.RLock()
-			peer := lastPeer
-			peerMu.RUnlock()
-			if peer != nil {
-				if written, writeErr := localRelay.WriteToUDP(buf[:n], peer); writeErr != nil {
-					cancel()
-					return
-				} else if written > 0 {
-					mtsTraffic.download.Add(uint64(written))
-				}
-			}
-		}
-	}()
-	<-ctx.Done()
-}
-
 
 // ipv4OnlyDNSNoData recognizes an IPv4 SOCKS5 UDP datagram carrying a DNS
 // AAAA question and returns a synthetic NOERROR/NODATA response. It leaves

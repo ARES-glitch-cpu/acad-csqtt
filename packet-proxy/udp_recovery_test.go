@@ -1,0 +1,138 @@
+package main
+
+import (
+	"context"
+	"io"
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestSOCKSUDPAssociationRecoversWithoutChangingLocalPort(t *testing.T) {
+	localTCP, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localTCP.Close()
+
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var calls atomic.Int32
+	firstPeer := make(chan net.Conn, 1)
+	factory := func(context.Context) (net.Conn, net.Conn, error) {
+		clientControl, serverControl := net.Pipe()
+		relayServer, listenErr := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if listenErr != nil {
+			_ = clientControl.Close()
+			_ = serverControl.Close()
+			return nil, nil, listenErr
+		}
+		relayClient, dialErr := net.DialUDP("udp4", nil, relayServer.LocalAddr().(*net.UDPAddr))
+		if dialErr != nil {
+			_ = clientControl.Close()
+			_ = serverControl.Close()
+			_ = relayServer.Close()
+			return nil, nil, dialErr
+		}
+		go func() {
+			buffer := make([]byte, 65535)
+			for {
+				n, source, readErr := relayServer.ReadFromUDP(buffer)
+				if readErr != nil {
+					return
+				}
+				_, _ = relayServer.WriteToUDP(buffer[:n], source)
+			}
+		}()
+		go func() {
+			_, _ = io.Copy(io.Discard, serverControl)
+			_ = serverControl.Close()
+			_ = relayServer.Close()
+		}()
+		if calls.Add(1) == 1 {
+			firstPeer <- serverControl
+		}
+		return clientControl, relayClient, nil
+	}
+
+	go func() {
+		conn, acceptErr := localTCP.Accept()
+		if acceptErr == nil {
+			serveSOCKS(parent, conn, func(context.Context, string, string) (net.Conn, error) {
+				return nil, io.EOF
+			}, factory)
+		}
+	}()
+
+	clientUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientUDP.Close()
+
+	clientControl, err := net.DialTimeout("tcp4", localTCP.Addr().String(), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientControl.Close()
+	_ = clientControl.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := clientControl.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var method [2]byte
+	if _, err := io.ReadFull(clientControl, method[:]); err != nil || method != [2]byte{5, 0} {
+		t.Fatalf("SOCKS greeting reply %v: %v", method, err)
+	}
+	clientPort := clientUDP.LocalAddr().(*net.UDPAddr).Port
+	request := []byte{5, 3, 0, 1, 127, 0, 0, 1, byte(clientPort >> 8), byte(clientPort)}
+	if _, err := clientControl.Write(request); err != nil {
+		t.Fatal(err)
+	}
+	var bindReply [10]byte
+	if _, err := io.ReadFull(clientControl, bindReply[:]); err != nil {
+		t.Fatal(err)
+	}
+	if bindReply[0] != 5 || bindReply[1] != 0 {
+		t.Fatalf("UDP ASSOCIATE failed: %v", bindReply)
+	}
+	localPort := int(bindReply[8])<<8 | int(bindReply[9])
+
+	sendAndExpect := func(value string) {
+		t.Helper()
+		packet := append([]byte{0, 0, 0, 1, 8, 8, 8, 8, 1, 187}, []byte(value)...)
+		if _, err := clientUDP.WriteToUDP(packet, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: localPort}); err != nil {
+			t.Fatal(err)
+		}
+		_ = clientUDP.SetReadDeadline(time.Now().Add(4 * time.Second))
+		buffer := make([]byte, 65535)
+		n, _, readErr := clientUDP.ReadFromUDP(buffer)
+		if readErr != nil {
+			t.Fatalf("UDP relay did not return %q: %v", value, readErr)
+		}
+		if string(buffer[:n]) != string(packet) {
+			t.Fatalf("UDP relay returned %q, want %q", buffer[:n], packet)
+		}
+	}
+
+	sendAndExpect("first")
+	select {
+	case first := <-firstPeer:
+		_ = first.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("first UDP control connection was not created")
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for calls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if calls.Load() < 2 {
+		t.Fatal("UDP association was not recreated after the upstream control connection closed")
+	}
+
+	// The second datagram uses the same SOCKS UDP port returned by the first
+	// association, proving that the application does not need to re-associate.
+	sendAndExpect("after-recovery")
+}

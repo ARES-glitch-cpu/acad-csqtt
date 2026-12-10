@@ -253,6 +253,12 @@ func TestMTSUpstreamPoolHedgesSlowSOCKSHandshake(t *testing.T) {
 	if activeSlow != 0 || activeFast != 1 {
 		t.Fatalf("unexpected active endpoint counts after hedged dial: slow=%d fast=%d", activeSlow, activeFast)
 	}
+	pool.mu.Lock()
+	fastConnectLatency := pool.health[1].lastConnect
+	pool.mu.Unlock()
+	if fastConnectLatency <= 0 || fastConnectLatency >= 3*time.Second {
+		t.Fatalf("winning endpoint connect latency = %s, expected a measured fast handshake", fastConnectLatency)
+	}
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
