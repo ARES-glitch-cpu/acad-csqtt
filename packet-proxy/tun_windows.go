@@ -420,7 +420,7 @@ func findDefaultIPv4Route() (routeInfo, error) {
 		mask, e2 := netip.ParseAddr(fields[1])
 		interfaceIP, e3 := netip.ParseAddr(fields[3])
 		metric, e4 := strconv.Atoi(fields[4])
-		if e1 != nil || e2 != nil || e3 != nil || e4 ||
+		if e1 != nil || e2 != nil || e3 != nil || e4 != nil ||
 			destination != netip.IPv4Unspecified() || mask != netip.IPv4Unspecified() ||
 			!interfaceIP.Is4() {
 			continue
