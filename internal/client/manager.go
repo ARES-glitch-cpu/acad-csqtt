@@ -31,6 +31,12 @@ type State struct {
 	Active         int       `json:"active"`
 	Upload         uint64    `json:"upload"`
 	Download       uint64    `json:"download"`
+	UploadKbps     float64   `json:"uploadKbps"`
+	DownloadKbps   float64   `json:"downloadKbps"`
+	StreamsActive  int       `json:"streamsActive"`
+	StreamsLimit   int       `json:"streamsLimit"`
+	StreamsCeiling int       `json:"streamsCeiling"`
+	StreamsWaiting int       `json:"streamsWaiting"`
 	IP             string    `json:"ip"`
 	Ready          bool      `json:"ready"`
 	Logs           []LogLine `json:"logs"`
@@ -467,9 +473,26 @@ func (m *Manager) consume(session uint64, kind, line string) {
 		return
 	}
 	if kind == "helper" && strings.HasPrefix(line, "MTS_STATS ") {
-		var active int
+		var active, streamsActive, streamsLimit, streamsCeiling, streamsWaiting int
 		var upload, download uint64
-		if _, err := fmt.Sscanf(line, "MTS_STATS active=%d upload=%d download=%d", &active, &upload, &download); err == nil {
+		var uploadKbps, downloadKbps float64
+		if n, err := fmt.Sscanf(line,
+			"MTS_STATS active=%d upload=%d download=%d upload_kbps=%f download_kbps=%f streams_active=%d streams_limit=%d streams_ceiling=%d streams_waiting=%d",
+			&active, &upload, &download, &uploadKbps, &downloadKbps,
+			&streamsActive, &streamsLimit, &streamsCeiling, &streamsWaiting); err == nil && n == 9 {
+			m.state.Active = active
+			m.state.Upload = upload
+			m.state.Download = download
+			m.state.UploadKbps = uploadKbps
+			m.state.DownloadKbps = downloadKbps
+			m.state.StreamsActive = streamsActive
+			m.state.StreamsLimit = streamsLimit
+			m.state.StreamsCeiling = streamsCeiling
+			m.state.StreamsWaiting = streamsWaiting
+			m.state.Revision++
+		} else if _, err := fmt.Sscanf(line, "MTS_STATS active=%d upload=%d download=%d", &active, &upload, &download); err == nil {
+			// Compatibility with an older helper binary that only reports
+			// cumulative bytes.
 			m.state.Active = active
 			m.state.Upload = upload
 			m.state.Download = download
