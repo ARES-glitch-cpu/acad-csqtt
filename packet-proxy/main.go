@@ -175,6 +175,7 @@ const (
 	mtsEndpointRecoveryPenalty   = 8
 	mtsEndpointHedgeDelay         = 1500 * time.Millisecond
 	mtsEndpointMaxParallelDials   = 2
+	mtsMaxConcurrentConnects      = 12
 )
 
 type mtsEndpointHealth struct {
@@ -187,16 +188,37 @@ type mtsEndpointHealth struct {
 }
 
 type mtsUpstreamPool struct {
-	endpoints []string
-	mu        sync.Mutex
-	health    []mtsEndpointHealth
-	next      int
+	endpoints    []string
+	mu           sync.Mutex
+	health       []mtsEndpointHealth
+	next         int
+	connectSlots chan struct{}
+	openWaiting  atomic.Int64
 }
 
 func newMTSUpstreamPool(endpoints []string) *mtsUpstreamPool {
 	return &mtsUpstreamPool{
-		endpoints: append([]string(nil), endpoints...),
-		health:    make([]mtsEndpointHealth, len(endpoints)),
+		endpoints:    append([]string(nil), endpoints...),
+		health:       make([]mtsEndpointHealth, len(endpoints)),
+		connectSlots: make(chan struct{}, mtsMaxConcurrentConnects),
+	}
+}
+
+// acquireConnectSlot bounds only new TCP CONNECT handshakes. Established
+// tunnels keep flowing; excess browser opens wait locally rather than flooding
+// smux/KCP with a burst of SYN and CONNECT frames.
+func (p *mtsUpstreamPool) acquireConnectSlot(ctx context.Context) (func(), error) {
+	p.openWaiting.Add(1)
+	select {
+	case p.connectSlots <- struct{}{}:
+		p.openWaiting.Add(-1)
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-p.connectSlots })
+		}, nil
+	case <-ctx.Done():
+		p.openWaiting.Add(-1)
+		return nil, ctx.Err()
 	}
 }
 
@@ -449,7 +471,8 @@ func (p *mtsUpstreamPool) healthSummary() string {
 		parts = append(parts, fmt.Sprintf("ch%d=%s active=%d pending=%d socks_connect_ms=%d failures=%d cooldown_ms=%d",
 			index+1, status, state.active, state.pending, state.lastConnect.Milliseconds(), state.failures, remaining.Milliseconds()))
 	}
-	return strings.Join(parts, " | ")
+	return fmt.Sprintf("%s | connect_opens=%d/%d waiting=%d",
+		strings.Join(parts, " | "), len(p.connectSlots), cap(p.connectSlots), p.openWaiting.Load())
 }
 
 // isMTSChannelFailure deliberately excludes a SOCKS CONNECT rejection returned
@@ -580,6 +603,16 @@ func (c *trackedMTSUDPConn) Close() error {
 // channel instead of making a browser connection wait through the old
 // per-endpoint 25-second timeout.
 func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	releaseConnectSlot, err := p.acquireConnectSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseConnectSlot()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	type dialResult struct {
 		index   int
 		conn    net.Conn

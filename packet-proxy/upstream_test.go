@@ -344,3 +344,52 @@ func TestMTSUpstreamPoolAllowsOnlyOneHalfOpenProbePerChannel(t *testing.T) {
 		pool.releasePending(index)
 	}
 }
+
+
+func TestMTSConnectAdmissionQueueHonorsContextCancellation(t *testing.T) {
+	pool := newMTSUpstreamPool([]string{"127.0.0.1:10808"})
+	pool.connectSlots = make(chan struct{}, 1)
+
+	releaseFirst, err := pool.acquireConnectSlot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pool.connectSlots) != 1 {
+		t.Fatalf("connect slots in use = %d, want 1", len(pool.connectSlots))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, acquireErr := pool.acquireConnectSlot(ctx)
+		done <- acquireErr
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for pool.openWaiting.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if pool.openWaiting.Load() != 1 {
+		releaseFirst()
+		t.Fatalf("waiting connect opens = %d, want 1", pool.openWaiting.Load())
+	}
+	cancel()
+	select {
+	case acquireErr := <-done:
+		if !errors.Is(acquireErr, context.Canceled) {
+			releaseFirst()
+			t.Fatalf("queued acquisition error = %v, want context cancellation", acquireErr)
+		}
+	case <-time.After(time.Second):
+		releaseFirst()
+		t.Fatal("queued connect acquisition did not honor cancellation")
+	}
+	if waiting := pool.openWaiting.Load(); waiting != 0 {
+		releaseFirst()
+		t.Fatalf("waiting connect opens after cancellation = %d, want 0", waiting)
+	}
+	releaseFirst()
+	if inFlight := len(pool.connectSlots); inFlight != 0 {
+		t.Fatalf("connect slots after release = %d, want 0", inFlight)
+	}
+}
