@@ -35,6 +35,8 @@ export interface Profile {
 export interface Update { version: string; url: string }
 export interface State {
   status: string; message: string; active: number; upload: number; download: number;
+  uploadKbps: number; downloadKbps: number; streamsActive: number; streamsLimit: number;
+  streamsCeiling: number; streamsWaiting: number;
   ip: string; ready: boolean; logs: {time: string; message: string; level: string}[];
   revision: number; update: Update | null; updateChecking: boolean; updateMessage: string;
 }
