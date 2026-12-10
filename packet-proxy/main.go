@@ -171,12 +171,15 @@ const (
 	mtsEndpointCooldown          = 2 * time.Second
 	mtsEndpointMaxCooldown       = 30 * time.Second
 	mtsEndpointRecoverySuccesses = 3
+	mtsEndpointRecoveryProbeDelay = time.Second
+	mtsEndpointRecoveryPenalty   = 8
 	mtsEndpointHedgeDelay         = 1500 * time.Millisecond
 	mtsEndpointMaxParallelDials   = 2
 )
 
 type mtsEndpointHealth struct {
 	active      int
+	pending     int
 	failures    int
 	successes   int
 	openUntil   time.Time
@@ -238,6 +241,122 @@ func (p *mtsUpstreamPool) pickEndpoint(excluded map[int]bool) int {
 		p.next = (best + 1) % len(p.endpoints)
 	}
 	return best
+}
+
+// reserveEndpoint selects and reserves a channel atomically. Pending SOCKS
+// handshakes count as load, so a burst of new connections cannot all choose
+// the same idle-looking channel. A recovering endpoint is eligible for one
+// half-open probe at a time and carries a penalty until it proves healthy.
+func (p *mtsUpstreamPool) reserveEndpoint(excluded map[int]bool) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.endpoints) == 0 {
+		return -1
+	}
+	if len(p.health) != len(p.endpoints) {
+		p.health = make([]mtsEndpointHealth, len(p.endpoints))
+	}
+
+	now := time.Now()
+	best, bestScore, bestDistance := -1, int(^uint(0)>>1), len(p.endpoints)+1
+	for i, state := range p.health {
+		if excluded[i] || state.openUntil.After(now) {
+			continue
+		}
+		if state.failures > 0 && state.pending > 0 {
+			continue
+		}
+		score := state.active + state.pending
+		if state.failures > 0 {
+			score += mtsEndpointRecoveryPenalty
+		}
+		distance := (i - p.next + len(p.endpoints)) % len(p.endpoints)
+		if score < bestScore || (score == bestScore && distance < bestDistance) {
+			best, bestScore, bestDistance = i, score, distance
+		}
+	}
+	if best < 0 {
+		return -1
+	}
+	p.health[best].pending++
+	p.next = (best + 1) % len(p.endpoints)
+	return best
+}
+
+func (p *mtsUpstreamPool) releasePending(index int) {
+	p.mu.Lock()
+	if index >= 0 && index < len(p.health) && p.health[index].pending > 0 {
+		p.health[index].pending--
+	}
+	p.mu.Unlock()
+}
+
+func (p *mtsUpstreamPool) markAttemptConnected(index int, elapsed time.Duration) {
+	p.mu.Lock()
+	if index < 0 || index >= len(p.health) {
+		p.mu.Unlock()
+		return
+	}
+	state := &p.health[index]
+	if state.pending > 0 {
+		state.pending--
+	}
+	state.active++
+	if elapsed > 0 {
+		state.lastConnect = elapsed
+	}
+	recovered := false
+	if state.failures > 0 {
+		state.successes++
+		if state.successes >= mtsEndpointRecoverySuccesses {
+			state.failures = 0
+			state.successes = 0
+			state.openUntil = time.Time{}
+			recovered = true
+		} else {
+			// Space half-open probes apart; one successful dial is not enough
+			// evidence to send the full workload back to a recently bad path.
+			state.openUntil = time.Now().Add(mtsEndpointRecoveryProbeDelay)
+		}
+	} else {
+		state.successes = 0
+		state.openUntil = time.Time{}
+	}
+	p.mu.Unlock()
+	if recovered {
+		log.Printf("MTS Link VP8Channel %d recovered after %d successful probes; returning it to the healthy pool",
+			index+1, mtsEndpointRecoverySuccesses)
+	}
+}
+
+func (p *mtsUpstreamPool) markAttemptFailed(index int, cause error, elapsed time.Duration) {
+	p.mu.Lock()
+	if index < 0 || index >= len(p.health) {
+		p.mu.Unlock()
+		return
+	}
+	state := &p.health[index]
+	if state.pending > 0 {
+		state.pending--
+	}
+	state.failures++
+	state.successes = 0
+	if elapsed > 0 {
+		state.lastConnect = elapsed
+	}
+	shift := state.failures - 1
+	if shift > 4 {
+		shift = 4
+	}
+	cooldown := mtsEndpointCooldown * time.Duration(1<<shift)
+	if cooldown > mtsEndpointMaxCooldown {
+		cooldown = mtsEndpointMaxCooldown
+	}
+	state.openUntil = time.Now().Add(cooldown)
+	failures := state.failures
+	p.mu.Unlock()
+	log.Printf("MTS Link VP8Channel %d temporarily deprioritized for %s after transport failure (%d consecutive): %v",
+		index+1, cooldown, failures, cause)
 }
 
 func (p *mtsUpstreamPool) markConnected(index int) {
@@ -327,8 +446,8 @@ func (p *mtsUpstreamPool) healthSummary() string {
 		} else if state.failures > 0 {
 			status = "recovering"
 		}
-		parts = append(parts, fmt.Sprintf("ch%d=%s active=%d socks_connect_ms=%d failures=%d cooldown_ms=%d",
-			index+1, status, state.active, state.lastConnect.Milliseconds(), state.failures, remaining.Milliseconds()))
+		parts = append(parts, fmt.Sprintf("ch%d=%s active=%d pending=%d socks_connect_ms=%d failures=%d cooldown_ms=%d",
+			index+1, status, state.active, state.pending, state.lastConnect.Milliseconds(), state.failures, remaining.Milliseconds()))
 	}
 	return strings.Join(parts, " | ")
 }
@@ -483,7 +602,7 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 	var lastErr error
 
 	startAttempt := func() bool {
-		index := p.pickEndpoint(attempted)
+		index := p.reserveEndpoint(attempted)
 		if index < 0 {
 			return false
 		}
@@ -496,14 +615,15 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 			defer workers.Done()
 			attemptCtx, cancel := context.WithTimeout(dialCtx, mtsEndpointDialTimeout)
 			conn, err := socks5Dialer(endpoint)(attemptCtx, network, address)
-			if attemptCtx.Err() != nil {
+			if attemptErr := attemptCtx.Err(); attemptErr != nil {
 				if conn != nil {
 					_ = conn.Close()
 					conn = nil
 				}
-				if err == nil {
-					err = attemptCtx.Err()
-				}
+				// Replace the socket-close error caused by a hedged loser with
+				// the actual context cancellation. Otherwise a healthy channel
+				// is incorrectly quarantined for "use of closed network connection".
+				err = attemptErr
 			}
 			cancel()
 			results <- dialResult{index: index, conn: conn, err: err, elapsed: time.Since(attemptStarted)}
@@ -568,7 +688,7 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 		case result := <-results:
 			active--
 			if result.err == nil && result.conn != nil {
-				p.markConnectedLatency(result.index, result.elapsed)
+				p.markAttemptConnected(result.index, result.elapsed)
 				stopAndDrain()
 				return &trackedMTSConn{
 					Conn: result.conn,
@@ -581,11 +701,18 @@ func (p *mtsUpstreamPool) dial(ctx context.Context, network, address string) (ne
 			}
 			if result.err != nil {
 				lastErr = result.err
-				// Cancellation of a losing hedge is expected and must not
-				// poison that channel's health score.
-				if !errors.Is(result.err, context.Canceled) && isMTSChannelFailure(result.err) {
-					p.markFailedLatency(result.index, result.err, result.elapsed)
+				// Every reservation is released. Only a genuine transport
+				// failure affects channel health; cancelled hedges and remote
+				// destination rejections do not.
+				if errors.Is(result.err, context.Canceled) {
+					p.releasePending(result.index)
+				} else if isMTSChannelFailure(result.err) {
+					p.markAttemptFailed(result.index, result.err, result.elapsed)
+				} else {
+					p.releasePending(result.index)
 				}
+			} else {
+				p.releasePending(result.index)
 			}
 
 			// A fast rejection/timeout immediately frees a slot for another
@@ -615,7 +742,7 @@ func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, net.Conn,
 	attempted := make(map[int]bool, len(p.endpoints))
 	var lastErr error
 	for len(attempted) < len(p.endpoints) {
-		index := p.pickEndpoint(attempted)
+		index := p.reserveEndpoint(attempted)
 		if index < 0 {
 			break
 		}
@@ -623,10 +750,22 @@ func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, net.Conn,
 		attemptStarted := time.Now()
 		attemptCtx, cancel := context.WithTimeout(ctx, mtsEndpointDialTimeout)
 		control, udp, err := socks5UDPAssociate(attemptCtx, p.endpoints[index])
+		attemptErr := attemptCtx.Err()
 		cancel()
 		elapsed := time.Since(attemptStarted)
+		if attemptErr != nil {
+			if control != nil {
+				_ = control.Close()
+				control = nil
+			}
+			if udp != nil {
+				_ = udp.Close()
+				udp = nil
+			}
+			err = attemptErr
+		}
 		if err == nil {
-			p.markConnectedLatency(index, elapsed)
+			p.markAttemptConnected(index, elapsed)
 			var associationFailureOnce sync.Once
 			fail := func(cause error) {
 				if isMTSChannelFailure(cause) {
@@ -642,8 +781,12 @@ func (p *mtsUpstreamPool) udpAssociate(ctx context.Context) (net.Conn, net.Conn,
 			return trackedControl, trackedRelay, nil
 		}
 		lastErr = err
-		if isMTSChannelFailure(err) {
-			p.markFailedLatency(index, err, elapsed)
+		if errors.Is(err, context.Canceled) {
+			p.releasePending(index)
+		} else if isMTSChannelFailure(err) {
+			p.markAttemptFailed(index, err, elapsed)
+		} else {
+			p.releasePending(index)
 		}
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()

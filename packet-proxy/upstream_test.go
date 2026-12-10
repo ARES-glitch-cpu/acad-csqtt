@@ -254,6 +254,15 @@ func TestMTSUpstreamPoolHedgesSlowSOCKSHandshake(t *testing.T) {
 		t.Fatalf("unexpected active endpoint counts after hedged dial: slow=%d fast=%d", activeSlow, activeFast)
 	}
 	pool.mu.Lock()
+	slowHealth, fastHealth := pool.health[0], pool.health[1]
+	pool.mu.Unlock()
+	if slowHealth.failures != 0 || slowHealth.pending != 0 {
+		t.Fatalf("cancelled losing hedge incorrectly penalized the slow channel: %#v", slowHealth)
+	}
+	if fastHealth.failures != 0 || fastHealth.pending != 0 {
+		t.Fatalf("winning channel has unexpected failures or pending attempts: %#v", fastHealth)
+	}
+	pool.mu.Lock()
 	fastConnectLatency := pool.health[1].lastConnect
 	pool.mu.Unlock()
 	if fastConnectLatency <= 0 || fastConnectLatency >= 3*time.Second {
@@ -267,5 +276,60 @@ func TestMTSUpstreamPoolHedgesSlowSOCKSHandshake(t *testing.T) {
 	pool.mu.Unlock()
 	if activeFast != 0 {
 		t.Fatalf("winning endpoint active count after close = %d, want 0", activeFast)
+	}
+}
+
+
+func TestMTSUpstreamPoolReservesPendingAttemptsAcrossChannels(t *testing.T) {
+	pool := newMTSUpstreamPool([]string{
+		"127.0.0.1:10808",
+		"127.0.0.1:10809",
+		"127.0.0.1:10810",
+	})
+
+	first := pool.reserveEndpoint(nil)
+	second := pool.reserveEndpoint(nil)
+	if first < 0 || second < 0 || first == second {
+		t.Fatalf("pending reservations were not distributed: first=%d second=%d", first, second)
+	}
+	pool.mu.Lock()
+	firstPending, secondPending := pool.health[first].pending, pool.health[second].pending
+	pool.mu.Unlock()
+	if firstPending != 1 || secondPending != 1 {
+		t.Fatalf("pending reservations not recorded: first=%d second=%d", firstPending, secondPending)
+	}
+	pool.releasePending(first)
+	pool.releasePending(second)
+}
+
+func TestMTSUpstreamPoolAllowsOnlyOneHalfOpenProbePerChannel(t *testing.T) {
+	pool := newMTSUpstreamPool([]string{
+		"127.0.0.1:10808",
+		"127.0.0.1:10809",
+		"127.0.0.1:10810",
+	})
+	for i := range pool.endpoints {
+		pool.markFailed(i, errors.New("test channel outage"))
+		pool.mu.Lock()
+		pool.health[i].openUntil = time.Time{} // Simulate each cooldown expiring.
+		pool.mu.Unlock()
+	}
+
+	reserved := make(map[int]bool)
+	for range pool.endpoints {
+		index := pool.reserveEndpoint(nil)
+		if index < 0 {
+			t.Fatal("expected one half-open probe per channel")
+		}
+		if reserved[index] {
+			t.Fatalf("channel %d received more than one concurrent half-open probe", index+1)
+		}
+		reserved[index] = true
+	}
+	if index := pool.reserveEndpoint(nil); index >= 0 {
+		t.Fatalf("reserved all channels but another probe was allowed on channel %d", index+1)
+	}
+	for index := range reserved {
+		pool.releasePending(index)
 	}
 }
