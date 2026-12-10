@@ -361,21 +361,7 @@ func findBestIPv4Route(target netip.Addr) (routeInfo, error) {
 	if err != nil {
 		return routeInfo{}, fmt.Errorf("route print: %w: %s", err, strings.TrimSpace(string(output)))
 	}
-	indexByAddress := map[string]int{}
-	interfaces, _ := net.Interfaces()
-	for _, iface := range interfaces {
-		if iface.Name == csqttTunName {
-			continue
-		}
-		addresses, _ := iface.Addrs()
-		for _, raw := range addresses {
-			prefix, parseErr := netip.ParsePrefix(raw.String())
-			if parseErr == nil && prefix.Addr().Is4() {
-				indexByAddress[prefix.Addr().String()] = iface.Index
-			}
-		}
-	}
-
+	indexByAddress := ipv4InterfaceIndexes()
 	best := routeInfo{PrefixLength: -1, Metric: int(^uint(0) >> 1)}
 	for _, line := range strings.Split(string(output), "\n") {
 		fields := strings.Fields(line)
@@ -395,7 +381,7 @@ func findBestIPv4Route(target netip.Addr) (routeInfo, error) {
 		if bitCount != 32 {
 			continue
 		}
-		prefix := netip.PrefixFrom(destination, prefixLength)
+		prefix := netip.PrefixFrom(destination, prefixLength).Masked()
 		if !prefix.Contains(target) {
 			continue
 		}
@@ -409,13 +395,76 @@ func findBestIPv4Route(target netip.Addr) (routeInfo, error) {
 		}
 		if prefixLength > best.PrefixLength ||
 			(prefixLength == best.PrefixLength && metric < best.Metric) {
-			best = routeInfo{InterfaceIndex: ifIndex, Gateway: gateway, Prefix: prefix.Masked(), PrefixLength: prefixLength, Metric: metric}
+			best = routeInfo{InterfaceIndex: ifIndex, Gateway: gateway, Prefix: prefix, PrefixLength: prefixLength, Metric: metric}
 		}
 	}
 	if best.InterfaceIndex == 0 {
 		return routeInfo{}, fmt.Errorf("не найден подходящий физический маршрут к %s", target)
 	}
 	return best, nil
+}
+
+func findDefaultIPv4Route() (routeInfo, error) {
+	output, err := hiddenCommand("route.exe", "print", "-4").CombinedOutput()
+	if err != nil {
+		return routeInfo{}, fmt.Errorf("route print: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	indexByAddress := ipv4InterfaceIndexes()
+	best := routeInfo{PrefixLength: -1, Metric: int(^uint(0) >> 1)}
+	for _, line := range strings.Split(string(output), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		destination, e1 := netip.ParseAddr(fields[0])
+		mask, e2 := netip.ParseAddr(fields[1])
+		interfaceIP, e3 := netip.ParseAddr(fields[3])
+		metric, e4 := strconv.Atoi(fields[4])
+		if e1 != nil || e2 != nil || e3 != nil || e4 ||
+			destination != netip.IPv4Unspecified() || mask != netip.IPv4Unspecified() ||
+			!interfaceIP.Is4() {
+			continue
+		}
+		ifIndex := indexByAddress[interfaceIP.String()]
+		if ifIndex == 0 {
+			continue
+		}
+		gateway := "0.0.0.0"
+		if address, parseErr := netip.ParseAddr(fields[2]); parseErr == nil && address.Is4() {
+			gateway = address.String()
+		}
+		if metric < best.Metric {
+			best = routeInfo{
+				InterfaceIndex: ifIndex,
+				Gateway: gateway,
+				Prefix: netip.MustParsePrefix("0.0.0.0/0"),
+				PrefixLength: 0,
+				Metric: metric,
+			}
+		}
+	}
+	if best.InterfaceIndex == 0 {
+		return routeInfo{}, errors.New("не найден физический IPv4 default route")
+	}
+	return best, nil
+}
+
+func ipv4InterfaceIndexes() map[string]int {
+	indexByAddress := map[string]int{}
+	interfaces, _ := net.Interfaces()
+	for _, iface := range interfaces {
+		if iface.Name == csqttTunName {
+			continue
+		}
+		addresses, _ := iface.Addrs()
+		for _, raw := range addresses {
+			prefix, parseErr := netip.ParsePrefix(raw.String())
+			if parseErr == nil && prefix.Addr().Is4() {
+				indexByAddress[prefix.Addr().String()] = iface.Index
+			}
+		}
+	}
+	return indexByAddress
 }
 
 func routeMaskString(prefix netip.Prefix) string {
