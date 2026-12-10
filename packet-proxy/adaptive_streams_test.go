@@ -154,11 +154,6 @@ func TestAdaptiveStreamGateDoesNotPunishCallerCancellation(t *testing.T) {
 	if after != before {
 		t.Fatalf("caller cancellation changed limit: %d -> %d", before, after)
 	}
-	gate.observeDial(5*time.Second, context.DeadlineExceeded)
-	_, after, _, _ = gate.snapshot()
-	if after != before {
-		t.Fatalf("caller deadline changed limit: %d -> %d", before, after)
-	}
 }
 
 func TestAdaptiveStreamGateReducesLimitForSlowSuccessfulHandshake(t *testing.T) {
@@ -168,5 +163,24 @@ func TestAdaptiveStreamGateReducesLimitForSlowSuccessfulHandshake(t *testing.T) 
 	_, after, _, _ := gate.snapshot()
 	if after >= before {
 		t.Fatalf("slow successful handshake did not lower admission limit: %d -> %d", before, after)
+	}
+}
+
+
+func TestAdaptiveStreamGateDoesNotPenalizeCallerDeadlineDuringDial(t *testing.T) {
+	gate := newAdaptiveStreamGate(64, "balanced")
+	_, before, _, _ := gate.snapshot()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	base := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if _, err := withAdaptiveStreamGate(base, gate)(ctx, "tcp", "example.test:443"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("dial error = %v, want caller deadline", err)
+	}
+	_, after, _, _ := gate.snapshot()
+	if after != before {
+		t.Fatalf("caller deadline changed limit: %d -> %d", before, after)
 	}
 }
