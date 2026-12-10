@@ -772,6 +772,19 @@ func serveSOCKSUDP(parent context.Context, control net.Conn, requestedHost strin
 			copyAddr.IP = append(net.IP(nil), source.IP...)
 			lastPeer = &copyAddr
 			peerMu.Unlock()
+
+			// The MTS Link egress is IPv4-only. Answer DNS AAAA queries with
+			// NOERROR/NODATA locally so Windows and applications choose the
+			// corresponding A record instead of repeatedly attempting IPv6.
+			if response, handled := ipv4OnlyDNSNoData(buf[:n]); handled {
+				if _, writeErr := localRelay.WriteToUDP(response, source); writeErr != nil {
+					cancel()
+					return
+				} else {
+					mtsTraffic.download.Add(uint64(len(response)))
+				}
+				continue
+			}
 			if written, writeErr := upstreamRelay.Write(buf[:n]); writeErr != nil {
 				log.Printf("MTS Link UDP relay send failed: %v", writeErr)
 				cancel()
@@ -805,6 +818,80 @@ func serveSOCKSUDP(parent context.Context, control net.Conn, requestedHost strin
 	<-ctx.Done()
 }
 
+
+// ipv4OnlyDNSNoData recognizes an IPv4 SOCKS5 UDP datagram carrying a DNS
+// AAAA question and returns a synthetic NOERROR/NODATA response. It leaves
+// all other UDP traffic untouched. The SOCKS5 UDP envelope is preserved so
+// tun2socks receives the response from the expected relay endpoint.
+func ipv4OnlyDNSNoData(packet []byte) ([]byte, bool) {
+	if len(packet) < 10 || packet[0] != 0 || packet[1] != 0 || packet[2] != 0 {
+		return nil, false
+	}
+
+	addrEnd := 0
+	switch packet[3] {
+	case 1: // IPv4
+		addrEnd = 8
+	case 3: // Domain name
+		if len(packet) < 5 {
+			return nil, false
+		}
+		nameLen := int(packet[4])
+		addrEnd = 5 + nameLen
+	case 4: // IPv6
+		addrEnd = 20
+	default:
+		return nil, false
+	}
+	if addrEnd+2 > len(packet) {
+		return nil, false
+	}
+	if binary.BigEndian.Uint16(packet[addrEnd:addrEnd+2]) != 53 {
+		return nil, false
+	}
+	dnsOffset := addrEnd + 2
+	dns := packet[dnsOffset:]
+	if len(dns) < 17 || binary.BigEndian.Uint16(dns[4:6]) == 0 {
+		return nil, false
+	}
+
+	// DNS question names in client queries are normally uncompressed. Reject
+	// malformed or compressed names rather than modifying an ambiguous packet.
+	cursor := 12
+	for {
+		if cursor >= len(dns) {
+			return nil, false
+		}
+		labelLen := int(dns[cursor])
+		cursor++
+		if labelLen == 0 {
+			break
+		}
+		if labelLen&0xc0 != 0 || labelLen > 63 || cursor+labelLen > len(dns) {
+			return nil, false
+		}
+		cursor += labelLen
+	}
+	if cursor+4 > len(dns) {
+		return nil, false
+	}
+	qtype := binary.BigEndian.Uint16(dns[cursor : cursor+2])
+	qclass := binary.BigEndian.Uint16(dns[cursor+2 : cursor+4])
+	if qtype != 28 || qclass != 1 { // AAAA / IN
+		return nil, false
+	}
+
+	responseDNS := append([]byte(nil), dns...)
+	flags := binary.BigEndian.Uint16(responseDNS[2:4])
+	flags |= 0x8000 | 0x0080 // QR=1, RA=1
+	flags &^= 0x020f          // TC=0, RCODE=NOERROR
+	binary.BigEndian.PutUint16(responseDNS[2:4], flags)
+	binary.BigEndian.PutUint16(responseDNS[6:8], 0)  // ANCOUNT
+	binary.BigEndian.PutUint16(responseDNS[8:10], 0) // NSCOUNT
+	response := append([]byte(nil), packet[:dnsOffset]...)
+	response = append(response, responseDNS...)
+	return response, true
+}
 
 // Preserve bytes already buffered by net/http after CONNECT (e.g. TLS ClientHello).
 type bufferedConn struct {
