@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -509,5 +510,66 @@ func TestMTSIPv6ConnectRejectedImmediately(t *testing.T) {
 	}
 	if dialCalled {
 		t.Fatal("IPv6 CONNECT unexpectedly reached the IPv4-only upstream dialer")
+	}
+}
+
+
+func makeSOCKSUDPDNSQuery(qtype uint16) []byte {
+	packet := []byte{0, 0, 0, 1, 8, 8, 8, 8, 0, 53}
+	dns := make([]byte, 12)
+	binary.BigEndian.PutUint16(dns[0:2], 0x1234)
+	binary.BigEndian.PutUint16(dns[2:4], 0x0100) // RD
+	binary.BigEndian.PutUint16(dns[4:6], 1)      // one question
+	dns = append(dns,
+		7, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
+		3, 'c', 'o', 'm', 0,
+		byte(qtype>>8), byte(qtype), 0, 1, // QTYPE, QCLASS=IN
+	)
+	return append(packet, dns...)
+}
+
+func TestIPv4OnlyDNSAnswersAAAAWithNoData(t *testing.T) {
+	query := makeSOCKSUDPDNSQuery(28)
+	response, ok := ipv4OnlyDNSNoData(query)
+	if !ok {
+		t.Fatal("AAAA DNS query was not recognized")
+	}
+	if len(response) != len(query) {
+		t.Fatalf("response length = %d, want %d", len(response), len(query))
+	}
+	if string(response[:10]) != string(query[:10]) {
+		t.Fatal("SOCKS5 UDP envelope changed")
+	}
+	dns := response[10:]
+	if binary.BigEndian.Uint16(dns[0:2]) != 0x1234 {
+		t.Fatal("DNS transaction ID changed")
+	}
+	flags := binary.BigEndian.Uint16(dns[2:4])
+	if flags&0x8000 == 0 || flags&0x0080 == 0 || flags&0x000f != 0 {
+		t.Fatalf("invalid NOERROR DNS response flags: %#04x", flags)
+	}
+	if binary.BigEndian.Uint16(dns[4:6]) != 1 ||
+		binary.BigEndian.Uint16(dns[6:8]) != 0 ||
+		binary.BigEndian.Uint16(dns[8:10]) != 0 {
+		t.Fatal("expected one question and no answer/authority records")
+	}
+}
+
+func TestIPv4OnlyDNSLeavesAAndNonDNSDatagramsUntouched(t *testing.T) {
+	if _, ok := ipv4OnlyDNSNoData(makeSOCKSUDPDNSQuery(1)); ok {
+		t.Fatal("A query must be forwarded upstream")
+	}
+	if _, ok := ipv4OnlyDNSNoData([]byte{0, 0, 0, 1, 8, 8}); ok {
+		t.Fatal("truncated UDP datagram must not be handled")
+	}
+	fragmented := makeSOCKSUDPDNSQuery(28)
+	fragmented[2] = 1
+	if _, ok := ipv4OnlyDNSNoData(fragmented); ok {
+		t.Fatal("fragmented SOCKS5 UDP datagram must not be handled")
+	}
+	wrongPort := makeSOCKSUDPDNSQuery(28)
+	wrongPort[9] = 54
+	if _, ok := ipv4OnlyDNSNoData(wrongPort); ok {
+		t.Fatal("non-DNS UDP traffic must not be handled")
 	}
 }
