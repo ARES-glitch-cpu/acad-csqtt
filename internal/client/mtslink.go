@@ -113,6 +113,20 @@ func normalizedNetworkProfile(profile string) string {
 	}
 }
 
+// effectiveMTSICEMode maps AUTO to a carrier-safe ICE policy: direct
+// connections advertise UDP and TCP together so ICE can choose a working
+// pair; corporate HTTP CONNECT and TUN use TCP only because CONNECT cannot
+// carry UDP datagrams.
+func effectiveMTSICEMode(p Profile) string {
+	if p.ICEMode != "auto" {
+		return p.ICEMode
+	}
+	if p.InternetMode == "proxy" || p.Tun == "1" {
+		return "tcp"
+	}
+	return "both"
+}
+
 // MTSLinkCommandWithPorts starts one independent VP8Channel Runtime per local SOCKS port.
 func MTSLinkCommandWithPorts(directory string, p Profile, socksPorts []int) ([]string, []string, error) {
 	channelCount, channelErr := parseVP8ChannelCount(p.VP8Channels)
@@ -133,10 +147,10 @@ func MTSLinkCommandWithPorts(directory string, p Profile, socksPorts []int) ([]s
 	if err != nil {
 		return nil, nil, err
 	}
-	if p.InternetMode == "proxy" && p.ICEMode != "tcp" {
+	if p.InternetMode == "proxy" && p.ICEMode != "tcp" && p.ICEMode != "auto" {
 		return nil, nil, fmt.Errorf("Для корпоративного HTTP/HTTPS-прокси выберите ICE TCP: UDP через HTTP CONNECT не передаётся.")
 	}
-	room, err := parsed.WithICE(p.ICEMode)
+	room, err := parsed.WithICE(effectiveMTSICEMode(p))
 	if err != nil {
 		return nil, nil, err
 	}
