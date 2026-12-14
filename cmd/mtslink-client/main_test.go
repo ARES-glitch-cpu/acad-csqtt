@@ -1,9 +1,12 @@
 package main
 
 import (
-	"time"
+	"context"
+	"io"
+	"net"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestBatchForChannelSharesAggregateBudget(t *testing.T) {
@@ -59,5 +62,111 @@ func TestChannelStaggerAndRetryDelay(t *testing.T) {
 	}
 	if got := channelStagger(0); got != 0 {
 		t.Fatalf("invalid channel index stagger = %s, want 0", got)
+	}
+}
+
+
+func TestSocks5DialContextConnectsDomainName(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		var greeting [3]byte
+		if _, err := io.ReadFull(conn, greeting[:]); err != nil {
+			serverErr <- err
+			return
+		}
+		if greeting != [3]byte{0x05, 0x01, 0x00} {
+			serverErr <- io.ErrUnexpectedEOF
+			return
+		}
+		if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
+			serverErr <- err
+			return
+		}
+		var header [4]byte
+		if _, err := io.ReadFull(conn, header[:]); err != nil {
+			serverErr <- err
+			return
+		}
+		if header != [4]byte{0x05, 0x01, 0x00, 0x03} {
+			serverErr <- io.ErrUnexpectedEOF
+			return
+		}
+		var hostLength [1]byte
+		if _, err := io.ReadFull(conn, hostLength[:]); err != nil {
+			serverErr <- err
+			return
+		}
+		host := make([]byte, int(hostLength[0])+2)
+		if _, err := io.ReadFull(conn, host); err != nil {
+			serverErr <- err
+			return
+		}
+		if string(host[:len(host)-2]) != "probe.invalid" || host[len(host)-2] != 0x01 || host[len(host)-1] != 0xbb {
+			serverErr <- io.ErrUnexpectedEOF
+			return
+		}
+		if _, err := conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x12, 0x34}); err != nil {
+			serverErr <- err
+			return
+		}
+		_, err = conn.Write([]byte("hello"))
+		serverErr <- err
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	conn, err := socks5DialContext(ctx, listener.Addr().String(), "probe.invalid:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatal(err)
+	}
+	if string(buf) != "hello" {
+		t.Fatalf("unexpected tunnel payload %q", buf)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSocks5DialContextRejectsUnsupportedAuthentication(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var greeting [3]byte
+		_, _ = io.ReadFull(conn, greeting[:])
+		_, _ = conn.Write([]byte{0x05, 0x02})
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	conn, err := socks5DialContext(ctx, listener.Addr().String(), "probe.invalid:443")
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("SOCKS5 proxy requiring authentication was accepted")
 	}
 }
