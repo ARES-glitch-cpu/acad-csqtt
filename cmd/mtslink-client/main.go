@@ -2,8 +2,12 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -210,9 +214,10 @@ func runChannel(stop <-chan struct{}, events chan<- channelEvent, channel channe
 			_ = channel.runtime.Stop(10000)
 			return
 		}
-		backoff = 2 * time.Second
 		ticker := time.NewTicker(time.Second)
 		running := true
+		probeFailures := 0
+		nextProbe := time.Now() // probe as soon as the local SOCKS endpoint is ready
 		for running {
 			select {
 			case <-stop:
@@ -221,13 +226,36 @@ func runChannel(stop <-chan struct{}, events chan<- channelEvent, channel channe
 				return
 			case <-ticker.C:
 				running = channel.runtime.State() == "running"
+				if !running || time.Now().Before(nextProbe) {
+					continue
+				}
+				nextProbe = time.Now().Add(dataProbeInterval)
+				result, probeErr := probeSocksDataPlane(channel.port)
+				if probeErr != nil {
+					probeFailures++
+					fmt.Printf("MTS_DATAPLANE_PROBE channel=%d status=fail consecutive=%d error=%q\n",
+						channel.index, probeFailures, probeErr.Error())
+					if probeFailures >= dataProbeFailureRounds {
+						fmt.Printf("MTS_DATAPLANE_STALLED channel=%d runtime_state=running consecutive_failures=%d action=rejoin\n",
+							channel.index, probeFailures)
+						if stopErr := channel.runtime.Stop(10000); stopErr != nil {
+							fmt.Printf("MTS_DATAPLANE_RECOVERY channel=%d stop_error=%q\n", channel.index, stopErr.Error())
+						}
+						running = false
+					}
+					continue
+				}
+				probeFailures = 0
+				backoff = 2 * time.Second
+				fmt.Printf("MTS_DATAPLANE_PROBE channel=%d status=ok endpoint=%s rtt_ms=%d rx_bytes=%d\n",
+					channel.index, result.endpoint, result.rtt.Milliseconds(), result.receivedBytes)
 			}
 		}
 		ticker.Stop()
 		if !sendChannelEvent(stop, events, channelEvent{index: channel.index, ready: false}) {
 			return
 		}
-		fmt.Printf("MTS_RECONNECTING channel=%d session ended; rejoining room\n", channel.index)
+		fmt.Printf("MTS_RECONNECTING channel=%d session ended or data-plane stalled; rejoining room\n", channel.index)
 		if !waitRetry(stop, channelRetryDelay(channel.index, backoff)) {
 			return
 		}
@@ -383,4 +411,196 @@ func main() {
 		fmt.Fprintln(os.Stderr, "MTS_ERROR "+err.Error())
 		os.Exit(1)
 	}
+}
+
+
+const (
+	dataProbeInterval       = 15 * time.Second
+	dataProbeTimeout        = 7 * time.Second
+	dataProbeFailureRounds  = 2
+)
+
+type dataProbeResult struct {
+	endpoint      string
+	rtt           time.Duration
+	receivedBytes int64
+}
+
+type dataProbeAttempt struct {
+	result dataProbeResult
+	err    error
+}
+
+// probeSocksDataPlane verifies the actual application/data path through the
+// same loopback SOCKS port used by applications, not just PeerConnection.State.
+func probeSocksDataPlane(socksPort int) (dataProbeResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), dataProbeTimeout)
+	defer cancel()
+
+	endpoints := []string{
+		"https://www.gstatic.com/generate_204",
+		"https://cp.cloudflare.com/generate_204",
+		"https://www.msftconnecttest.com/connecttest.txt",
+	}
+	results := make(chan dataProbeAttempt, len(endpoints))
+	for _, endpoint := range endpoints {
+		go func(endpoint string) {
+			results <- probeEndpoint(ctx, socksPort, endpoint)
+		}(endpoint)
+	}
+
+	failures := make([]string, 0, len(endpoints))
+	for range endpoints {
+		select {
+		case attempt := <-results:
+			if attempt.err == nil {
+				cancel()
+				return attempt.result, nil
+			}
+			failures = append(failures, attempt.result.endpoint+": "+attempt.err.Error())
+		case <-ctx.Done():
+			return dataProbeResult{}, fmt.Errorf("all HTTPS probes failed: %s", strings.Join(failures, "; "))
+		}
+	}
+	return dataProbeResult{}, fmt.Errorf("no HTTPS probe endpoint succeeded: %s", strings.Join(failures, "; "))
+}
+
+func probeEndpoint(ctx context.Context, socksPort int, endpoint string) dataProbeAttempt {
+	proxyAddress := net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort))
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _ string, address string) (net.Conn, error) {
+			return socks5DialContext(ctx, proxyAddress, address)
+		},
+		TLSHandshakeTimeout:   4 * time.Second,
+		ResponseHeaderTimeout: 4 * time.Second,
+		DisableKeepAlives:     true,
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{Transport: transport, Timeout: dataProbeTimeout}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return dataProbeAttempt{err: err}
+	}
+	request.Header.Set("Cache-Control", "no-cache, no-store")
+	request.Header.Set("User-Agent", "OLCRTC-MTS-Link-HealthProbe/1.0")
+
+	started := time.Now()
+	response, err := client.Do(request)
+	if err != nil {
+		return dataProbeAttempt{result: dataProbeResult{endpoint: endpoint}, err: err}
+	}
+	defer response.Body.Close()
+	received, bodyErr := io.Copy(io.Discard, io.LimitReader(response.Body, 1024))
+	if bodyErr != nil {
+		return dataProbeAttempt{result: dataProbeResult{endpoint: endpoint}, err: bodyErr}
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return dataProbeAttempt{
+			result: dataProbeResult{endpoint: endpoint},
+			err:    fmt.Errorf("HTTP status %d", response.StatusCode),
+		}
+	}
+	return dataProbeAttempt{
+		result: dataProbeResult{endpoint: response.Request.URL.Host, rtt: time.Since(started), receivedBytes: received},
+	}
+}
+
+// socks5DialContext implements SOCKS5 CONNECT without authentication. It
+// sends host names to the SOCKS server so DNS resolution follows the tunnel.
+func socks5DialContext(ctx context.Context, proxyAddress, targetAddress string) (net.Conn, error) {
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", proxyAddress)
+	if err != nil {
+		return nil, fmt.Errorf("connect local SOCKS5: %w", err)
+	}
+	fail := func(err error) (net.Conn, error) {
+		_ = conn.Close()
+		return nil, err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	if err := writeAll(conn, []byte{0x05, 0x01, 0x00}); err != nil {
+		return fail(fmt.Errorf("SOCKS5 greeting: %w", err))
+	}
+	var method [2]byte
+	if _, err := io.ReadFull(conn, method[:]); err != nil {
+		return fail(fmt.Errorf("SOCKS5 method response: %w", err))
+	}
+	if method[0] != 0x05 || method[1] != 0x00 {
+		return fail(fmt.Errorf("SOCKS5 requires unsupported authentication method %d", method[1]))
+	}
+
+	host, portText, err := net.SplitHostPort(targetAddress)
+	if err != nil {
+		return fail(fmt.Errorf("invalid SOCKS5 target %q: %w", targetAddress, err))
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return fail(fmt.Errorf("invalid SOCKS5 target port %q", portText))
+	}
+	request := []byte{0x05, 0x01, 0x00}
+	if ip := net.ParseIP(host); ip != nil {
+		if ipv4 := ip.To4(); ipv4 != nil {
+			request = append(request, 0x01)
+			request = append(request, ipv4...)
+		} else {
+			request = append(request, 0x04)
+			request = append(request, ip.To16()...)
+		}
+	} else {
+		if len(host) == 0 || len(host) > 255 {
+			return fail(fmt.Errorf("invalid SOCKS5 target hostname length"))
+		}
+		request = append(request, 0x03, byte(len(host)))
+		request = append(request, []byte(host)...)
+	}
+	request = append(request, byte(port>>8), byte(port))
+	if err := writeAll(conn, request); err != nil {
+		return fail(fmt.Errorf("SOCKS5 CONNECT request: %w", err))
+	}
+	var reply [4]byte
+	if _, err := io.ReadFull(conn, reply[:]); err != nil {
+		return fail(fmt.Errorf("SOCKS5 CONNECT response: %w", err))
+	}
+	if reply[0] != 0x05 || reply[1] != 0x00 {
+		return fail(fmt.Errorf("SOCKS5 CONNECT rejected with code %d", reply[1]))
+	}
+	var tailLength int
+	switch reply[3] {
+	case 0x01:
+		tailLength = 6
+	case 0x03:
+		var length [1]byte
+		if _, err := io.ReadFull(conn, length[:]); err != nil {
+			return fail(fmt.Errorf("SOCKS5 bound address: %w", err))
+		}
+		tailLength = int(length[0]) + 2
+	case 0x04:
+		tailLength = 18
+	default:
+		return fail(fmt.Errorf("SOCKS5 returned unknown address type %d", reply[3]))
+	}
+	if _, err := io.CopyN(io.Discard, conn, int64(tailLength)); err != nil {
+		return fail(fmt.Errorf("SOCKS5 bound address: %w", err))
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return fail(fmt.Errorf("clear SOCKS5 deadline: %w", err))
+	}
+	return conn, nil
+}
+
+func writeAll(writer io.Writer, value []byte) error {
+	for len(value) > 0 {
+		written, err := writer.Write(value)
+		if err != nil {
+			return err
+		}
+		if written == 0 {
+			return io.ErrShortWrite
+		}
+		value = value[written:]
+	}
+	return nil
 }
