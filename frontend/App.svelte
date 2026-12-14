@@ -211,7 +211,7 @@
       {key:'vp8_channels',label:'Независимые VP8Channel (1–4)',options:['1','2','3','4'],hint:'Каждый канал — отдельная сессия MTS Link, WebRTC PeerConnection и KCP. Новые TCP-потоки распределяются по наименее загруженному доступному каналу; при сбоях канал временно исключается.'},
       {key:'max_streams',label:'Верхний предел TCP-потоков (1–2048)',hint:'Это потолок для автоматического ограничителя. В профиле stable приложение начинает с 6 и обычно не поднимается выше 12; при плохих соединениях лимит снижается.'},
       {key:'network_profile',label:'Профиль управления нагрузкой',options:['stable','balanced','performance'],hint:'stable — осторожный допуск потоков для слабой отдачи; balanced — больше параллелизма; performance — быстрее на хорошей сети, но выше риск перегрузки.'},
-      {key:'ice_mode',label:'ICE-режим',options:['tcp','udp','both']}
+      {key:'ice_mode',label:'ICE-режим (AUTO / TCP / UDP / BOTH)',options:['auto','tcp','udp','both'],hint:'AUTO: без внешнего прокси предлагает UDP+TCP и позволяет ICE выбрать рабочий маршрут; с корпоративным HTTP CONNECT или TUN автоматически использует только TCP. UDP через обычный HTTP CONNECT не проходит.'}
      ]}/>
     </section>
     <section class="card settings-card">
@@ -230,7 +230,7 @@
       {key:'proxy_user',label:'Логин'},
       {key:'proxy_password',label:'Пароль',secret:true}
      ]}/>
-     <p class="feedback">{#if profile.internet_mode==='proxy'}{#if profile.ice_mode==='tcp'}Корпоративный прокси включён: ICE TCP идёт через HTTP CONNECT. При отказе CONNECT прямое подключение не используется.{:else}Для корпоративного HTTP/HTTPS-прокси выберите ICE TCP. UDP и режим TCP + UDP отключены для предотвращения обхода прокси.{/if}{:else}Режим direct — подключение без внешнего прокси. Учётные данные сохраняются в локальном profile.json.{/if}</p>
+     <p class="feedback">{#if profile.internet_mode==='proxy'}{#if profile.ice_mode==='tcp' || profile.ice_mode==='auto'}Корпоративный прокси включён: ICE TCP идёт через HTTP CONNECT (для AUTO TCP выбирается автоматически). При отказе CONNECT прямое подключение не используется.{:else}Для корпоративного HTTP/HTTPS-прокси выберите ICE TCP. UDP и режим TCP + UDP отключены для предотвращения обхода прокси.{/if}{:else}Режим direct — подключение без внешнего прокси. AUTO предлагает UDP и TCP; ICE выбирает рабочую пару. Учётные данные сохраняются в локальном profile.json.{/if}</p>
     </section>
     <section class="card settings-card">
      <h2>Локальные прокси</h2><p>Эти адреса слушают только 127.0.0.1.</p>
