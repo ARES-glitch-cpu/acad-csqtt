@@ -43,7 +43,7 @@ export interface State {
 export interface Initial { profile: Profile; state: State; version: string; error: string }
 export const defaults: Profile = {
   provider: 'mtslink', mts_profile: '', transport: 'vp8channel', fps: '30',
-  batch_size: '64', ice_mode: 'tcp', udp_relay: '1',
+  batch_size: '64', ice_mode: 'auto', udp_relay: '1',
   role: 'client', share_link: '', client_password: '', dns: '',
   server: '', password: '', hashes: '', proxy: '', proxy_user: '', proxy_password: '',
   socks_port: '1080', http_port: '8080', workers: '6', turn: '', obfs: 'unified', srtp: 'auto',
