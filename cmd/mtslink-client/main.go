@@ -248,7 +248,7 @@ func runChannel(stop <-chan struct{}, events chan<- channelEvent, channel channe
 				probeFailures = 0
 				backoff = 2 * time.Second
 				fmt.Printf("MTS_DATAPLANE_PROBE channel=%d status=ok endpoint=%s rtt_ms=%d rx_bytes=%d\n",
-					channel.index, result.endpoint, result.rtt.Milliseconds(), result.receivedBytes)
+					channel.index, result.endpoint, result.statusCode, result.rtt.Milliseconds(), result.receivedBytes)
 			}
 		}
 		ticker.Stop()
@@ -424,6 +424,7 @@ type dataProbeResult struct {
 	endpoint      string
 	rtt           time.Duration
 	receivedBytes int64
+	statusCode    int
 }
 
 type dataProbeAttempt struct {
@@ -491,18 +492,15 @@ func probeEndpoint(ctx context.Context, socksPort int, endpoint string) dataProb
 		return dataProbeAttempt{result: dataProbeResult{endpoint: endpoint}, err: err}
 	}
 	defer response.Body.Close()
-	received, bodyErr := io.Copy(io.Discard, io.LimitReader(response.Body, 1024))
-	if bodyErr != nil {
-		return dataProbeAttempt{result: dataProbeResult{endpoint: endpoint}, err: bodyErr}
-	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return dataProbeAttempt{
-			result: dataProbeResult{endpoint: endpoint},
-			err:    fmt.Errorf("HTTP status %d", response.StatusCode),
-		}
-	}
+	received, _ := io.Copy(io.Discard, io.LimitReader(response.Body, 1024))
+	// Any real HTTP response (including 403, 429 or 503) proves that the
+	// SOCKS/KCP path reached the destination. Do not reconnect just because
+	// one health endpoint refuses the request at the application layer.
 	return dataProbeAttempt{
-		result: dataProbeResult{endpoint: response.Request.URL.Host, rtt: time.Since(started), receivedBytes: received},
+		result: dataProbeResult{
+			endpoint: response.Request.URL.Host, rtt: time.Since(started),
+			receivedBytes: received, statusCode: response.StatusCode,
+		},
 	}
 }
 
