@@ -247,7 +247,7 @@ func runChannel(stop <-chan struct{}, events chan<- channelEvent, channel channe
 				}
 				probeFailures = 0
 				backoff = 2 * time.Second
-				fmt.Printf("MTS_DATAPLANE_PROBE channel=%d status=ok endpoint=%s rtt_ms=%d rx_bytes=%d\n",
+				fmt.Printf("MTS_DATAPLANE_PROBE channel=%d status=ok endpoint=%s http_status=%d rtt_ms=%d rx_bytes=%d\n",
 					channel.index, result.endpoint, result.statusCode, result.rtt.Milliseconds(), result.receivedBytes)
 			}
 		}
