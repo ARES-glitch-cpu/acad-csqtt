@@ -8,7 +8,7 @@ require (
 	golang.org/x/sys v0.49.0
 )
 
-replace github.com/openlibrecommunity/olcrtc => github.com/ARES-glitch-cpu/olcrtc v0.0.0-20261210143151-c861e1fc8841
+replace github.com/openlibrecommunity/olcrtc => github.com/ARES-glitch-cpu/olcrtc v0.0.0-20261214160858-12542f44efb4
 replace github.com/pion/ice/v4 => ./build/pion-ice-proxy
 
 require (
