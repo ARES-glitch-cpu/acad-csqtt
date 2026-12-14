@@ -52,7 +52,7 @@ type Profile struct {
 func DefaultProfile() Profile {
 	return Profile{
 		Provider: "mtslink", MTSProfile: "", Transport: "vp8channel",
-		FPS: "30", BatchSize: "64", ICEMode: "tcp", UDPRelay: "1",
+		FPS: "30", BatchSize: "64", ICEMode: "auto", UDPRelay: "1",
 		Role: "client", Proxy: "", ProxyScheme: "http",
 		SocksPort: "1080", HTTPPort: "8080", Workers: "6",
 		Obfs: "unified", SRTP: "auto", Generation: "0",
@@ -110,8 +110,8 @@ func (p Profile) ValidateMTS() error {
 	if err != nil || batch < 1 || batch > 4096 {
 		return errors.New("Batch должен быть в диапазоне от 1 до 4096.")
 	}
-	if p.ICEMode != "tcp" && p.ICEMode != "udp" && p.ICEMode != "both" {
-		return errors.New("Выберите ICE: TCP, UDP или TCP + UDP.")
+	if p.ICEMode != "auto" && p.ICEMode != "tcp" && p.ICEMode != "udp" && p.ICEMode != "both" {
+		return errors.New("Выберите ICE: AUTO, TCP, UDP или TCP + UDP.")
 	}
 	if p.UDPRelay != "0" && p.UDPRelay != "1" {
 		return errors.New("Неверное значение UDP relay.")
@@ -137,14 +137,14 @@ func (p Profile) ValidateMTS() error {
 	if p.InternetMode != "" && p.InternetMode != "direct" && p.InternetMode != "proxy" {
 		return errors.New("Выберите прямое подключение или внешний HTTP/HTTPS-прокси.")
 	}
-	if p.InternetMode == "proxy" && p.ICEMode != "tcp" {
+	if p.InternetMode == "proxy" && p.ICEMode != "tcp" && p.ICEMode != "auto" {
 		return errors.New("Для корпоративного HTTP/HTTPS-прокси выберите ICE TCP: UDP через HTTP CONNECT не передаётся.")
 	}
 	if p.Tun == "1" {
 		if runtime.GOOS != "windows" {
 			return errors.New("Встроенный TUN для MTS Link сейчас поддерживается только в Windows.")
 		}
-		if p.InternetMode != "proxy" || p.ICEMode != "tcp" {
+		if p.InternetMode != "proxy" || (p.ICEMode != "tcp" && p.ICEMode != "auto") {
 			return errors.New("Для TUN MTS Link требуется корпоративный HTTP/HTTPS-прокси и ICE TCP.")
 		}
 		if p.UDPRelay != "1" {
