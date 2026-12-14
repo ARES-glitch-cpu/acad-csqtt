@@ -305,3 +305,35 @@ func TestMTSNetworkProfileNormalization(t *testing.T) {
 		}
 	}
 }
+
+
+func TestMTSAutoICESelectsCarrierSafeMode(t *testing.T) {
+	p := DefaultProfile()
+	p.MTSProfile = testMTSURI
+	p.ICEMode = "auto"
+	p.InternetMode = "direct"
+	if got := effectiveMTSICEMode(p); got != "both" {
+		t.Fatalf("direct AUTO ICE = %q, want both", got)
+	}
+	_, env, err := MTSLinkCommand(t.TempDir(), p, 10888)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(env, "\n"), "OLCRTC_ROOM=https://my.mts-link.ru/j/123/456?ice=both") {
+		t.Fatal("direct AUTO must advertise UDP and TCP candidates")
+	}
+
+	p.InternetMode = "proxy"
+	p.ProxyScheme = "http"
+	p.Proxy = "192.0.2.10:8080"
+	if got := effectiveMTSICEMode(p); got != "tcp" {
+		t.Fatalf("proxy AUTO ICE = %q, want tcp", got)
+	}
+	_, env, err = MTSLinkCommand(t.TempDir(), p, 10888)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(env, "\n"), "OLCRTC_ROOM=https://my.mts-link.ru/j/123/456?ice=tcp") {
+		t.Fatal("corporate-proxy AUTO must use TCP ICE through CONNECT")
+	}
+}
