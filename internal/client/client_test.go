@@ -1,12 +1,18 @@
 package client
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -127,6 +133,149 @@ func TestAuthenticatedConnect(t *testing.T) {
 		t.Fatal("CONNECT authorization missing")
 	}
 }
+
+func TestCheckProxyReports403WithGatewayDetails(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	body := "ERR_ACCESS_DENIED: CONNECT denied by corporate policy"
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		reader := bufio.NewReader(conn)
+		for {
+			line, readErr := reader.ReadString('\n')
+			if readErr != nil || line == "\r\n" {
+				break
+			}
+		}
+		fmt.Fprintf(conn, "HTTP/1.1 403 Forbidden\r\nServer: CorporateProxy/1.0\r\nVia: edge-17\r\nX-Squid-Error: ERR_ACCESS_DENIED\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+	}()
+
+	p := DefaultProfile()
+	p.Proxy = listener.Addr().String()
+	p.ProxyScheme = "http"
+	err = CheckProxy(context.Background(), p)
+	if err == nil {
+		t.Fatal("403 CONNECT response must be reported")
+	}
+	for _, want := range []string{"HTTP 403", "CorporateProxy/1.0", "edge-17", "ERR_ACCESS_DENIED", "CONNECT denied"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("diagnostic missing %q: %v", want, err)
+		}
+	}
+}
+
+func TestCheckProxyReports407AndRedactsCredentials(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	body := "login=test-user password=test-secret"
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		reader := bufio.NewReader(conn)
+		for {
+			line, readErr := reader.ReadString('\n')
+			if readErr != nil || line == "\r\n" {
+				break
+			}
+		}
+		fmt.Fprintf(conn, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+	}()
+
+	p := DefaultProfile()
+	p.Proxy = listener.Addr().String()
+	p.ProxyUser = "test-user"
+	p.ProxyPassword = "test-secret"
+	err = CheckProxy(context.Background(), p)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 407") || !strings.Contains(err.Error(), "Negotiate") {
+		t.Fatalf("expected detailed 407 authentication diagnostic, got: %v", err)
+	}
+	if strings.Contains(err.Error(), p.ProxyUser) || strings.Contains(err.Error(), p.ProxyPassword) {
+		t.Fatalf("proxy credentials leaked in diagnostic: %v", err)
+	}
+}
+
+func TestCheckProxySupportsHTTPSProxyTLS(t *testing.T) {
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Host != "dns.google:443" {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		want := "Basic " + base64.StdEncoding.EncodeToString([]byte("test-user:test-secret"))
+		if r.Header.Get("Proxy-Authorization") != want {
+			http.Error(w, "bad auth", http.StatusProxyAuthRequired)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxy.Close()
+
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(proxy.Certificate())
+
+	p := DefaultProfile()
+	p.Proxy = proxyURL.Host
+	p.ProxyScheme = "https"
+	p.ProxyUser = "test-user"
+	p.ProxyPassword = "test-secret"
+	if err := checkProxy(context.Background(), p, &tls.Config{RootCAs: roots}); err != nil {
+		t.Fatalf("HTTPS proxy CONNECT failed: %v", err)
+	}
+}
+
+func TestTransportUsesConfiguredHTTPSProxyScheme(t *testing.T) {
+	p := DefaultProfile()
+	p.InternetMode = "proxy"
+	p.Proxy = "proxy.example:8443"
+	p.ProxyScheme = "https"
+	p.ProxyUser = "test-user"
+	p.ProxyPassword = "test-secret"
+
+	tr, err := transport(p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.CloseIdleConnections()
+	req, err := http.NewRequest(http.MethodGet, "https://example.com/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyURL, err := tr.Proxy(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proxyURL == nil || proxyURL.Scheme != "https" || proxyURL.Host != p.Proxy {
+		t.Fatalf("wrong proxy URL: %#v", proxyURL)
+	}
+	user := proxyURL.User.Username()
+	if user != p.ProxyUser {
+		t.Fatalf("proxy username = %q", user)
+	}
+	if got, ok := proxyURL.User.Password(); !ok || got != p.ProxyPassword {
+		t.Fatal("HTTPS proxy password was not retained")
+	}
+}
+
 func TestEventFloodIsBoundedAndMasksSecrets(t *testing.T) {
 	m := NewManager(t.TempDir(), "1.4.1")
 	defer m.Close()

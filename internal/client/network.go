@@ -25,57 +25,173 @@ type Update struct {
 	URL     string `json:"url"`
 }
 
+func configuredProxyScheme(p Profile) (string, error) {
+	scheme := strings.ToLower(strings.TrimSpace(p.ProxyScheme))
+	if scheme == "" {
+		scheme = "http"
+	}
+	if scheme != "http" && scheme != "https" {
+		return "", errors.New("Тип внешнего прокси должен быть HTTP или HTTPS.")
+	}
+	return scheme, nil
+}
+
 func transport(p Profile, local bool) (*http.Transport, error) {
-	t := &http.Transport{DialContext: (&net.Dialer{Timeout: 8 * time.Second}).DialContext, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, TLSHandshakeTimeout: 8 * time.Second, ResponseHeaderTimeout: 10 * time.Second}
+	t := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 8 * time.Second}).DialContext,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:   8 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+	}
 	if local {
 		t.Proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: "127.0.0.1:" + p.HTTPPort})
 	} else if p.InternetMode == "proxy" {
-		host, _, e := Address(p.Proxy)
-		if e != nil || net.ParseIP(host) == nil {
-			return nil, errors.New("Укажите IP и порт корпоративного прокси.")
+		if _, _, err := Address(p.Proxy); err != nil {
+			return nil, fmt.Errorf("Внешний прокси: %w", err)
 		}
-		proxy := &url.URL{Scheme: "http", Host: p.Proxy}
-		if p.ProxyUser != "" {
+		scheme, err := configuredProxyScheme(p)
+		if err != nil {
+			return nil, err
+		}
+		proxy := &url.URL{Scheme: scheme, Host: p.Proxy}
+		if p.ProxyUser != "" || p.ProxyPassword != "" {
 			proxy.User = url.UserPassword(p.ProxyUser, p.ProxyPassword)
 		}
 		t.Proxy = http.ProxyURL(proxy)
 	}
 	return t, nil
 }
+
+// CheckProxy tests the configured proxy using a standards-based CONNECT
+// request. HTTPS proxy mode first establishes TLS to the proxy itself.
 func CheckProxy(ctx context.Context, p Profile) error {
-	if _, _, e := Address(p.Proxy); e != nil {
-		return e
+	return checkProxy(ctx, p, nil)
+}
+
+// checkProxy accepts an optional TLS config for tests and enterprise CA setups.
+// Production uses the operating system's normal certificate trust store.
+func checkProxy(ctx context.Context, p Profile, proxyTLSConfig *tls.Config) error {
+	host, _, err := Address(p.Proxy)
+	if err != nil {
+		return err
 	}
-	conn, e := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp", p.Proxy)
-	if e != nil {
-		return errors.New("Прокси недоступен: проверьте адрес и сеть.")
+	scheme, err := configuredProxyScheme(p)
+	if err != nil {
+		return err
+	}
+	if strings.ContainsAny(p.ProxyUser+p.ProxyPassword, "\r\n") || strings.Contains(p.ProxyUser, ":") {
+		return errors.New("Неверная авторизация прокси: проверьте логин и пароль.")
+	}
+
+	conn, err := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp", p.Proxy)
+	if err != nil {
+		return errors.New("Прокси недоступен: проверьте адрес, порт и сетевой доступ.")
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(8 * time.Second))
-	target := p.Turn
-	if target == "" {
-		target = "dns.google"
+
+	deadline := time.Now().Add(8 * time.Second)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
 	}
-	target = net.JoinHostPort(target, "443")
-	auth := ""
-	if p.ProxyUser != "" {
-		if strings.ContainsAny(p.ProxyUser+p.ProxyPassword, "\r\n") {
-			return errors.New("Неверная авторизация.")
+	_ = conn.SetDeadline(deadline)
+
+	if scheme == "https" {
+		config := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host}
+		if proxyTLSConfig != nil {
+			config = proxyTLSConfig.Clone()
+			config.ServerName = host
+			if config.MinVersion < tls.VersionTLS12 {
+				config.MinVersion = tls.VersionTLS12
+			}
 		}
-		auth = "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(p.ProxyUser+":"+p.ProxyPassword)) + "\r\n"
+		tlsConn := tls.Client(conn, config)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			return fmt.Errorf("TLS до HTTPS-прокси не установлен: %w", err)
+		}
+		conn = tlsConn
 	}
-	if _, e = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", target, target, auth); e != nil {
-		return e
+
+	targetHost := strings.TrimSpace(p.Turn)
+	if targetHost == "" {
+		targetHost = "dns.google"
 	}
-	response, e := http.ReadResponse(bufio.NewReader(io.LimitReader(conn, 32768)), &http.Request{Method: "CONNECT"})
-	if e != nil {
-		return errors.New("Прокси вернул неверный ответ.")
+	target := net.JoinHostPort(targetHost, "443")
+
+	var request strings.Builder
+	fmt.Fprintf(&request, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", target, target)
+	request.WriteString("Proxy-Connection: Keep-Alive\r\n")
+	if p.ProxyUser != "" || p.ProxyPassword != "" {
+		auth := base64.StdEncoding.EncodeToString([]byte(p.ProxyUser + ":" + p.ProxyPassword))
+		fmt.Fprintf(&request, "Proxy-Authorization: Basic %s\r\n", auth)
 	}
-	if response.StatusCode != 200 {
-		return fmt.Errorf("HTTP %d: CONNECT отклонён прокси.", response.StatusCode)
+	request.WriteString("\r\n")
+	if _, err := io.WriteString(conn, request.String()); err != nil {
+		return fmt.Errorf("Не удалось отправить CONNECT прокси: %w", err)
 	}
-	return nil
+
+	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		return errors.New("Прокси вернул некорректный HTTP-ответ на CONNECT.")
+	}
+	if response.StatusCode >= 200 && response.StatusCode < 300 {
+		return nil
+	}
+	return proxyRejectionError(response, p.ProxyUser, p.ProxyPassword)
 }
+
+func proxyRejectionError(response *http.Response, username, password string) error {
+	var reason string
+	switch response.StatusCode {
+	case http.StatusProxyAuthRequired:
+		reason = "прокси отклонил или запросил аутентификацию (проверьте тип авторизации, логин и пароль)"
+	case http.StatusForbidden:
+		reason = "прокси запретил CONNECT для указанного назначения"
+	case http.StatusMethodNotAllowed:
+		reason = "прокси не разрешает метод CONNECT"
+	case http.StatusTooManyRequests:
+		reason = "прокси ограничил частоту запросов"
+	default:
+		reason = "прокси отклонил CONNECT"
+	}
+
+	details := make([]string, 0, 6)
+	for _, name := range []string{"Server", "Via", "Proxy-Agent", "X-Squid-Error", "Proxy-Authenticate"} {
+		value := strings.TrimSpace(response.Header.Get(name))
+		if value != "" {
+			details = append(details, name+"="+sanitizeProxyText(value, username, password))
+		}
+	}
+	if response.Body != nil && (response.ContentLength > 0 || len(response.TransferEncoding) > 0) {
+		body, _ := io.ReadAll(io.LimitReader(response.Body, 1024))
+		if text := sanitizeProxyText(string(body), username, password); strings.TrimSpace(text) != "" {
+			details = append(details, "body="+text)
+		}
+		_ = response.Body.Close()
+	}
+	if len(details) == 0 {
+		return fmt.Errorf("HTTP %d: %s.", response.StatusCode, reason)
+	}
+	return fmt.Errorf("HTTP %d: %s (%s).", response.StatusCode, reason, strings.Join(details, "; "))
+}
+
+func sanitizeProxyText(value, username, password string) string {
+	if password != "" {
+		value = strings.ReplaceAll(value, password, "[скрыто]")
+	}
+	if username != "" {
+		value = strings.ReplaceAll(value, username, "[скрыто]")
+	}
+	var out strings.Builder
+	for _, r := range value {
+		if r == '\r' || r == '\n' || r == '\t' {
+			out.WriteByte(' ')
+		} else if r >= 0x20 && r != 0x7f {
+			out.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(out.String())
+}
+
 func CheckInternet(ctx context.Context, p Profile) (string, error) {
 	t, e := transport(p, true)
 	if e != nil {
